@@ -1,0 +1,439 @@
+"""IO service: datasets, consent, private queries, minis and exports, hosted beside the gateway.
+
+Everything here runs on IO's side. Original files stay in the person's workspace; the model only ever gets the
+masked view (codes for the columns the person chose to hide). The same workspace folder is the masking proxy's
+data_dir, so the gateway, the MCP tools and the consent page share one vault, one set of choices and one id per file.
+"""
+import datetime as dt
+import hashlib
+import html
+import json
+import math
+import os
+import re
+import secrets
+import threading
+from pathlib import Path
+from urllib.parse import parse_qs
+
+from lib import privacy  # io/desktop/lib, put on sys.path by gateway.py
+from lib.privacy_engine.pseudonymize import PseudonymMap, TOKEN_RE, normalise
+
+POLICY_VERSION = 1
+ID_HEADING = re.compile(r'\b(id|phone|mobile|aadha?r|account|ration card)\b', re.I)
+MAX_ROWS = 200
+
+
+REASONS = [('identifier', 'Its heading says it identifies someone'), ('validator', 'Looks like phone numbers or IDs'),
+           ('free-text', 'Free text that can mention people'), ('names', 'Looks like people\'s names'),
+           ('numeric measure', 'Amounts, not about one person'), ('small numbers', 'Counts or measures'),
+           ('scanner unavailable', 'Checked by patterns only')]
+
+
+def plain_reason(reason):
+    hits = [text for key, text in REASONS if key in reason]
+    return '; '.join(hits) or 'Nothing that identifies a person found'
+
+
+def now():
+    return dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds')
+
+
+def table_name(sheet):
+    name = re.sub(r'[^a-z0-9]+', '_', sheet.lower()).strip('_') or 'sheet'
+    return name if not name[0].isdigit() else 't_' + name
+
+
+def jsonable(v):
+    if v is None or (isinstance(v, float) and math.isnan(v)):
+        return None
+    if isinstance(v, (int, float, str, bool)):
+        return v
+    return str(v)
+
+
+class Workspace:
+    """One person's folder on IO: datasets/<id>/<file>, privacy.json, vault/, minis/, exports/."""
+
+    def __init__(self, root):
+        self.root = Path(root)
+        self.lock = threading.RLock()
+
+    # ---------- datasets ----------
+    def dataset_dir(self, ds):
+        if not re.fullmatch(r'[0-9a-f]{12}', ds or ''):
+            raise KeyError('Unknown dataset')
+        d = self.root / 'datasets' / ds
+        if not d.exists():
+            raise KeyError('Unknown dataset')
+        return d
+
+    def meta(self, ds):
+        return json.loads((self.dataset_dir(ds) / 'meta.json').read_text())
+
+    def save_meta(self, ds, meta):
+        privacy._write(self.dataset_dir(ds) / 'meta.json', meta)
+
+    def file_key(self, ds):
+        return f"datasets/{ds}/{self.meta(ds)['file']}"
+
+    def add(self, filename, data):
+        """Store an uploaded file. The id is its fingerprint, so the same file twice is the same dataset and keeps
+        its consent; a changed file is a new dataset and is asked about again."""
+        name = re.sub(r'[^\w.\- ]+', '_', Path(filename).name)[:120] or 'file.xlsx'
+        fp = hashlib.sha256(data).hexdigest()
+        ds = fp[:12]
+        d = self.root / 'datasets' / ds
+        with self.lock:
+            if not (d / 'meta.json').exists():
+                d.mkdir(parents=True, exist_ok=True, mode=0o700)
+                (d / name).write_bytes(data)
+                os.chmod(d / name, 0o600)
+                privacy._write(d / 'meta.json', {'file': name, 'fingerprint': fp, 'added': now(),
+                                                 'token': secrets.token_urlsafe(18), 'consent': None})
+        return ds
+
+    def approved(self, ds):
+        c = self.meta(ds).get('consent')
+        return bool(c and c.get('policy') == POLICY_VERSION and c.get('fingerprint') == self.meta(ds)['fingerprint'])
+
+    def sheets(self, ds):
+        frames, _ = privacy.fk.raw_sheets(str(self.root / self.file_key(ds)))
+        return frames
+
+    def suggestions(self, ds):
+        """Per sheet: each column, whether we suggest hiding it from the model, why, and samples before and after."""
+        path = str(self.root / self.file_key(ds))
+        out = {}
+        for sheet in self.sheets(ds):
+            rows = privacy.suggest(path, sheet)
+            for r in rows:
+                if not r['mask'] and ID_HEADING.search(r['column']):
+                    r['mask'], r['reason'] = True, 'identifier column heading'
+                    frame = privacy._frame(path, sheet)[[r['column']]]
+                    coded = privacy._code_frame(frame, {r['column']: True}, PseudonymMap())
+                    r['as_sent'] = coded[r['column']].head(3).astype(str).tolist()
+                r['reason'] = plain_reason(r['reason'])
+            out[sheet] = rows
+        return out
+
+    def approve(self, ds, columns):
+        """Record the person's choice: hidden columns become codes everywhere the model could see them."""
+        with self.lock:
+            privacy.set(self.root, self.file_key(ds), mode='mask', columns={c: bool(v) for c, v in columns.items()})
+            privacy.session_vault(self.root)  # seed every hidden cell now, so the gateway knows them all
+            meta = self.meta(ds)
+            meta['consent'] = {'policy': POLICY_VERSION, 'fingerprint': meta['fingerprint'], 'at': now(),
+                               'hidden': sorted(c for c, v in columns.items() if v)}
+            self.save_meta(ds, meta)
+
+    def vault(self):
+        return privacy.active_vault(self.root, privacy._session_map(self.root))
+
+    def mask_value(self, v, vault):
+        """A value going to the model: known private values become their codes."""
+        if v is None or isinstance(v, bool):
+            return v
+        text = str(int(v)) if isinstance(v, float) and v.is_integer() else str(v)
+        code = vault.forward.get(normalise(text))
+        if code:
+            return code
+        if isinstance(v, str):
+            masked, _ = privacy._redact(v, vault, lambda s: [])
+            return masked
+        return v
+
+    def describe(self, ds, sample=5):
+        """What the model may see: sheets, columns, which are coded, row counts and a few masked rows."""
+        meta = self.meta(ds)
+        vault = self.vault()
+        hidden = set(meta['consent']['hidden'])
+        sheets = []
+        path = self.root / self.file_key(ds)
+        for sheet in self.sheets(ds):
+            frame = privacy.masked_frame(self.root, self.file_key(ds), path, sheet)
+            cols = [str(c) for c in frame.columns]
+            rows = [[self.mask_value(jsonable(v), vault) for v in row] for row in frame.head(sample).itertuples(index=False)]
+            sheets.append({'sheet': sheet, 'table': table_name(sheet), 'rows': len(frame),
+                           'columns': [{'name': c, 'coded': c in hidden} for c in cols], 'sample_rows': rows})
+        return {'dataset': ds, 'file': meta['file'], 'sheets': sheets,
+                'note': 'Coded columns hold codes (NAME_001...). Use codes as-is in SQL; IO matches them to the real '
+                        'values when it runs the query, and codes them again in the results.'}
+
+    # ---------- private queries ----------
+    def query(self, ds, sql, mask=True):
+        """Read-only SQL with DuckDB, inside IO.
+
+        mask=True (for the model): runs on the CODED copy, where every hidden cell is already its code. Nothing the
+        query computes can reveal a hidden value (not substr(), length() or ascii() either), because the real values
+        aren't there. Codes are consistent, so filters, joins and group-bys on them still work.
+        mask=False (for the person: exports and minis): runs on the original data; codes in the SQL are matched to
+        their real values first. These results never go back to the model."""
+        import duckdb
+        import pandas as pd
+        full = privacy._session_map(self.root)
+        if mask:
+            path = self.root / self.file_key(ds)
+            frames = {sheet: privacy.masked_frame(self.root, self.file_key(ds), path, sheet) for sheet in self.sheets(ds)}
+        else:
+            frames = self.sheets(ds)
+            sql = TOKEN_RE.sub(lambda m: full.display.get(m.group(), m.group()).replace("'", "''"), sql)
+        if re.search(r'\b(attach|copy|install|load|export|import|pragma|set|create|insert|update|delete|drop|alter|call)\b',
+                     re.sub(r"'[^']*'", "''", sql), re.I):
+            raise ValueError('Only read-only SELECT queries are allowed')
+        con = duckdb.connect(':memory:')
+        try:
+            for sheet, frame in frames.items():
+                frame = frame.copy()
+                for c in frame.columns:  # clean numeric columns become numbers; "Rs 8,500" stays text
+                    conv = frame[c].replace('', None)
+                    num = pd.to_numeric(conv, errors='coerce')
+                    if conv.notna().sum() and num.notna().sum() == conv.notna().sum():
+                        frame[c] = num
+                con.register(table_name(sheet), frame)
+            con.execute("SET enable_external_access=false")
+            con.execute("SET lock_configuration=true")
+            timer = threading.Timer(15, con.interrupt)
+            timer.start()
+            try:
+                cur = con.execute(sql)
+                cols = [d[0] for d in cur.description]
+                rows = cur.fetchmany(MAX_ROWS + 1)
+            finally:
+                timer.cancel()
+        finally:
+            con.close()
+        more = len(rows) > MAX_ROWS
+        rows = [[jsonable(v) for v in r] for r in rows[:MAX_ROWS]]
+        if mask:  # belt and braces: anything still matching a known value is coded (the gateway checks again)
+            vault = self.vault()
+            rows = [[self.mask_value(v, vault) for v in r] for r in rows]
+        return {'columns': cols, 'rows': rows, 'truncated': more}
+
+    def restore(self, text):
+        full = privacy._session_map(self.root)
+        return TOKEN_RE.sub(lambda m: full.display.get(m.group(), m.group()), text)
+
+    # ---------- minis ----------
+    def publish(self, title, page, datasets=()):
+        """Store a new version of a mini. The page keeps its codes on disk; real values are put back only when
+        the page is served to someone holding its link."""
+        slug = re.sub(r'[^a-z0-9]+', '-', title.lower()).strip('-')[:40] or 'mini'
+        d = self.root / 'minis' / slug
+        with self.lock:
+            d.mkdir(parents=True, exist_ok=True, mode=0o700)
+            mp = d / 'mini.json'
+            meta = json.loads(mp.read_text()) if mp.exists() else {'title': title, 'token': secrets.token_urlsafe(18),
+                                                                   'versions': []}
+            for ds in datasets:
+                if not self.approved(ds):
+                    raise PermissionError(f'Dataset {ds} has not been approved')
+            v = len(meta['versions']) + 1
+            (d / f'v{v}.html').write_text(page)
+            meta['versions'].append({'v': v, 'at': now(), 'datasets': list(datasets)})
+            meta['title'] = title
+            privacy._write(mp, meta)
+        return slug, v, meta['token']
+
+    def mini(self, slug, token):
+        d = self.root / 'minis' / slug
+        meta = json.loads((d / 'mini.json').read_text())
+        if not secrets.compare_digest(token or '', meta['token']):
+            raise PermissionError('Bad link')
+        v = meta['versions'][-1]
+        return meta, v, (d / f"v{v['v']}.html").read_text()
+
+    # ---------- exports ----------
+    def export(self, ds, sql, title):
+        from openpyxl import Workbook
+        result = self.query(ds, sql, mask=False)
+        wb = Workbook()
+        ws = wb.active
+        ws.title = re.sub(r'[\[\]:*?/\\]', ' ', title)[:31] or 'Export'
+        ws.append(result['columns'])
+        for r in result['rows']:
+            ws.append(r)
+        token = secrets.token_urlsafe(18)
+        d = self.root / 'exports' / token
+        d.mkdir(parents=True, mode=0o700)
+        name = (re.sub(r'[^\w\- ]+', '', title).strip() or 'export')[:60] + '.xlsx'
+        wb.save(d / name)
+        return token, name, len(result['rows'])
+
+
+# ---------- the consent page ----------
+PAGE = """<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+<title>{title}</title><style>
+body{{font:15px/1.5 system-ui,sans-serif;max-width:980px;margin:32px auto;padding:0 20px;color:#1d1d1f;background:#fafaf8}}
+h1{{font-size:22px;margin:0 0 4px}} .muted{{color:#666}} table{{border-collapse:collapse;width:100%;margin:8px 0 24px;background:#fff}}
+th,td{{border-bottom:1px solid #e6e6e2;padding:6px 8px;text-align:left;vertical-align:top;font-size:14px}}
+th{{background:#f1f0ec;font-weight:600}} .box{{background:#fff;border:1px solid #e6e6e2;border-radius:10px;padding:14px 18px;margin:16px 0}}
+code{{background:#f1f0ec;padding:1px 4px;border-radius:4px}} .hide{{color:#a33}} button{{font:inherit;padding:9px 18px;border-radius:8px;border:1px solid #bbb;background:#fff;cursor:pointer}}
+button.go{{background:#1d6b4f;color:#fff;border-color:#1d6b4f}} .ok{{background:#e8f5ee;border-color:#b6dcc7}}
+</style></head><body>{body}</body></html>"""
+
+
+def consent_page(ws, ds, token, sugg):
+    meta = ws.meta(ds)
+    rows_html = []
+    for sheet, rows in sugg.items():
+        trs = ''.join(
+            f"<tr><td><label><input type=checkbox name='hide' value='{html.escape(r['column'], quote=True)}'"
+            f"{' checked' if r['mask'] else ''}> {html.escape(r['column'])}</label></td>"
+            f"<td class=muted>{html.escape(r['reason'])}</td>"
+            f"<td>{html.escape(', '.join(r['samples'][:2]))}</td>"
+            f"<td>{html.escape(', '.join(r['as_sent'][:2])) if r['mask'] else html.escape(', '.join(r['samples'][:2]))}</td></tr>"
+            for r in rows)
+        rows_html.append(f"<h3>Sheet: {html.escape(sheet)}</h3><table><tr><th>Hide from the AI model</th>"
+                         f"<th>Why we suggest it</th><th>In your file</th><th>What the AI model sees</th></tr>{trs}</table>")
+    body = f"""<h1>Review before sharing: {html.escape(meta['file'])}</h1>
+<p class=muted>You asked Claude to work with this file. Choose what the AI model may see.</p>
+<div class=box><b>Where your data goes</b><ul>
+<li><b>IO</b> keeps the whole file, so it can answer questions and build dashboards with the real values.</li>
+<li><b>The AI model</b> (an outside company) sees column names, the columns you leave unticked, and codes such as
+<code>NAME_001</code> in place of the ticked columns.</li>
+<li>You see the real values in Claude's answers. Codes are swapped back on your screen.</li></ul></div>
+<form method=post>{''.join(rows_html)}
+<p><button class=go name=action value=approve>Share with codes</button> &nbsp; <button name=action value=cancel>Cancel</button></p>
+</form>"""
+    return PAGE.format(title='Review ' + html.escape(meta['file']), body=body)
+
+
+def done_page(text):
+    return PAGE.format(title='IO', body=f"<div class='box ok'><h1>{html.escape(text)}</h1>"
+                                         "<p>You can close this tab and go back to Claude.</p></div>")
+
+
+def handle_public(gw, h, path):
+    """Pages opened in a browser, guarded by the secret in the link: consent, minis, exports. Returns True if handled."""
+    parts = path.strip('/').split('/')
+    qs = parse_qs(h.path.split('?', 1)[1]) if '?' in h.path else {}
+    t = (qs.get('t') or [''])[0]
+    try:
+        if parts[0] == 'consent' and len(parts) == 3:  # /consent/<user>/<dataset>?t=...
+            ws = gw.workspace(parts[1])
+            meta = ws.meta(parts[2])
+            if not secrets.compare_digest(t, meta['token']):
+                return send_html(h, 403, done_page('This link is not valid.'))
+            if h.command == 'POST':
+                n = int(h.headers.get('Content-Length', '0') or 0)
+                form = parse_qs(h.rfile.read(n).decode())
+                if (form.get('action') or [''])[0] != 'approve':
+                    return send_html(h, 200, done_page('Nothing was shared.'))
+                hide = set(form.get('hide', []))
+                cols = {r['column']: (r['column'] in hide) for rows in ws.suggestions(parts[2]).values() for r in rows}
+                ws.approve(parts[2], cols)
+                return send_html(h, 200, done_page('Shared with codes. Claude can continue.'))
+            if ws.approved(parts[2]):
+                return send_html(h, 200, done_page('Already approved.'))
+            return send_html(h, 200, consent_page(ws, parts[2], t, ws.suggestions(parts[2])))
+        if parts[0] == 'm' and len(parts) >= 3:  # /m/<user>/<slug>/[data/<dataset>.json]?t=...
+            ws = gw.workspace(parts[1])
+            meta, v, page = ws.mini(parts[2], t)
+            if len(parts) == 5 and parts[3] == 'data':  # data source substitution: real rows for approved datasets
+                ds = parts[4].removesuffix('.json')
+                if ds not in v['datasets']:
+                    return send_json(h, 403, {'error': 'not part of this mini'})
+                out = {}
+                for sheet in ws.sheets(ds):
+                    out[table_name(sheet)] = ws.query(ds, f'SELECT * FROM "{table_name(sheet)}"', mask=False)
+                return send_json(h, 200, out)
+            page = ws.restore(page)
+            return send_html(h, 200, page, csp=True)
+        if parts[0] == 'x' and len(parts) == 4:  # /x/<user>/<token>/<name>
+            ws = gw.workspace(parts[1])
+            f = ws.root / 'exports' / parts[2] / parts[3]
+            if not re.fullmatch(r'[\w-]{20,}', parts[2]) or not f.is_file():
+                return send_html(h, 404, done_page('Not found.'))
+            data = f.read_bytes()
+            h.send_response(200)
+            h.send_header('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+            h.send_header('Content-Disposition', f'attachment; filename="{parts[3]}"')
+            h.send_header('Content-Length', str(len(data)))
+            h.end_headers()
+            h.wfile.write(data)
+            return True
+    except (KeyError, FileNotFoundError, PermissionError, ValueError):
+        return send_html(h, 404, done_page('Not found.'))
+    return False
+
+
+# A published mini may talk only to IO itself: no outside scripts, images, fonts or requests, so restored values
+# can't be sent anywhere else from the page.
+CSP = ("default-src 'none'; script-src 'unsafe-inline' 'self'; style-src 'unsafe-inline' 'self'; img-src 'self' data:; "
+       "connect-src 'self'; font-src 'self' data:; form-action 'none'; base-uri 'none'; frame-ancestors 'none'")
+
+
+def send_html(h, status, page, csp=False):
+    data = page.encode()
+    h.send_response(status)
+    h.send_header('Content-Type', 'text/html; charset=utf-8')
+    h.send_header('Content-Length', str(len(data)))
+    h.send_header('Cache-Control', 'no-store')
+    h.send_header('Referrer-Policy', 'no-referrer')
+    if csp:
+        h.send_header('Content-Security-Policy', CSP)
+    h.end_headers()
+    h.wfile.write(data)
+    return True
+
+
+def send_json(h, status, obj):
+    data = json.dumps(obj, ensure_ascii=False).encode()
+    h.send_response(status)
+    h.send_header('Content-Type', 'application/json')
+    h.send_header('Content-Length', str(len(data)))
+    h.send_header('Cache-Control', 'no-store')
+    h.end_headers()
+    h.wfile.write(data)
+    return True
+
+
+def handle_api(gw, h, user, path, base_url):
+    """/io/* calls from the person's MCP, authenticated with their IO key by the gateway."""
+    ws = gw.workspace(user)
+    n = int(h.headers.get('Content-Length', '0') or 0)
+    raw = h.rfile.read(n) if n else b''
+    parts = path.strip('/').split('/')[1:]
+    try:
+        if parts == ['datasets'] and h.command == 'POST':
+            name = h.headers.get('X-IO-Filename', 'file.xlsx')
+            ds = ws.add(name, raw)
+            return send_json(h, 200, status(ws, ds, user, base_url))
+        if len(parts) == 2 and parts[0] == 'datasets' and h.command == 'GET':
+            return send_json(h, 200, status(ws, parts[1], user, base_url))
+        body = json.loads(raw or b'{}')
+        if len(parts) == 3 and parts[0] == 'datasets' and parts[2] == 'query':
+            if not ws.approved(parts[1]):
+                return send_json(h, 403, status(ws, parts[1], user, base_url))
+            return send_json(h, 200, ws.query(parts[1], str(body.get('sql', ''))))
+        if parts == ['minis']:
+            slug, v, token = ws.publish(str(body.get('title', 'Mini')), str(body.get('html', '')), body.get('datasets') or [])
+            return send_json(h, 200, {'url': f'{base_url}/m/{user}/{slug}/?t={token}', 'version': v,
+                                      'data_url_pattern': f'./data/<dataset>.json?t={token}'})
+        if parts == ['exports']:
+            ds = str(body.get('dataset', ''))
+            if not ws.approved(ds):
+                return send_json(h, 403, status(ws, ds, user, base_url))
+            token, name, nrows = ws.export(ds, str(body.get('sql', '')), str(body.get('title', 'Export')))
+            return send_json(h, 200, {'url': f'{base_url}/x/{user}/{token}/{name}', 'rows': nrows})
+    except PermissionError as e:
+        return send_json(h, 403, {'error': str(e)})
+    except KeyError:
+        return send_json(h, 404, {'error': 'Unknown dataset'})
+    except Exception as e:  # SQL errors are shown to the model coded, like everything else
+        msg = str(e).split('\n')[0][:300]
+        try:
+            msg = ws.mask_value(msg, ws.vault())
+        except Exception:
+            msg = 'Query failed'
+        return send_json(h, 400, {'error': type(e).__name__ + ': ' + msg})
+    return send_json(h, 404, {'error': 'Unknown call'})
+
+
+def status(ws, ds, user, base_url):
+    meta = ws.meta(ds)
+    if ws.approved(ds):
+        return {'dataset': ds, 'file': meta['file'], 'approved': True, **ws.describe(ds)}
+    return {'dataset': ds, 'file': meta['file'], 'approved': False,
+            'consent_url': f"{base_url}/consent/{user}/{ds}?t={meta['token']}"}

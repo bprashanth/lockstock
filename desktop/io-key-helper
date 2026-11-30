@@ -1,0 +1,6 @@
+#!/bin/sh
+# Claude Desktop's inferenceCredentialHelper: prints this person's IO key. The key file is theirs, mode 0600.
+# Looks in $IO_KEY_FILE, then ~/.config/lockstock/io.key.
+f="${IO_KEY_FILE:-${HOME:-$(getent passwd "$(id -u)" | cut -d: -f6)}/.config/lockstock/io.key}"
+[ -r "$f" ] || { echo "No IO key at $f" >&2; exit 1; }
+tr -d '\n' < "$f"

@@ -1,0 +1,362 @@
+#!/usr/bin/env python3
+"""IO gateway: an Anthropic-compatible front for stock Claude Desktop.
+
+It checks the person's IO key, picks their workspace, and hands the request to io's masking proxy
+(io/desktop/lib/ccproxy.py), which codes private values going out and restores them coming back. The upstream
+credential (idli-remote) is added here and never reaches the person's computer.
+
+Run: io/desktop/.venv/bin/python -I gateway/gateway.py --port 8870
+"""
+import argparse
+import datetime as dt
+import hashlib
+import io as _io
+import json
+import os
+import re
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+import secrets
+import sys
+import threading
+from urllib.parse import urlsplit
+
+ROOT = Path(__file__).resolve().parent.parent
+IO_DESKTOP = Path(os.environ.get('IO_DESKTOP', ROOT.parent / 'io' / 'desktop')).resolve()
+sys.path.insert(0, str(IO_DESKTOP))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from lib import ccproxy  # noqa: E402
+import ioservice  # noqa: E402
+
+CONFIG = Path(os.environ.get('LOCKSTOCK_CONFIG', Path.home() / '.config' / 'lockstock'))
+DATA = Path(os.environ.get('LOCKSTOCK_DATA', Path.home() / 'lockstock-data'))
+UPSTREAM_KEY_FILE = Path.home() / '.config' / 'idlisseus' / 'openrouter.json'
+UPSTREAM = 'https://openrouter.ai/api'
+PUBLIC_URL = os.environ.get('LOCKSTOCK_PUBLIC_URL', 'http://127.0.0.1:8871').rstrip('/')
+
+# Tools the model is never offered in protected mode: they send pictures of the screen, and pictures can't be masked.
+WITHHELD_TOOLS = {'mcp__cowork__screenshot_artifact', 'mcp__cowork__screenshot_file_preview'}
+IMAGE_NOTE = '[An image was withheld by IO privacy: pictures can hold private values that codes cannot cover.]'
+
+
+def withhold_images(node):
+    """Replace image and document blocks anywhere in the conversation with a short note. Returns the count."""
+    n = 0
+    if isinstance(node, list):
+        for i, item in enumerate(node):
+            if isinstance(item, dict) and item.get('type') in ('image', 'document'):
+                node[i] = {'type': 'text', 'text': IMAGE_NOTE}
+                n += 1
+            else:
+                n += withhold_images(item)
+    elif isinstance(node, dict):
+        for v in node.values():
+            n += withhold_images(v)
+    return n
+
+# What Desktop is offered, and the upstream model each name stands for. Desktop shows the first as default.
+MODELS = json.loads(os.environ.get('LOCKSTOCK_MODELS', 'null') or 'null') or [
+    {'id': 'anthropic/claude-sonnet-5.5', 'display_name': 'Claude Sonnet 5.5'},
+    {'id': 'anthropic/claude-haiku-5.5', 'display_name': 'Claude Haiku 5.5'},
+    {'id': 'deepseek/deepseek-v4.1-flash', 'display_name': 'DeepSeek V4.1 Flash (open weights)'},
+]
+ALLOWED_MODELS = {m['id'] for m in MODELS}
+
+# Told to the model on every request, so codes read as the people and places they stand for.
+CODES_NOTE = ('IO privacy: private values in this conversation (names, phone numbers, IDs, places) were replaced '
+              'with codes such as NAME_001, PHONE_001 or PLACE_001 before reaching you. The person sees the real '
+              'value wherever you write a code. Treat each code as the real value: write it exactly as given, '
+              'address people by their code, and never call codes placeholders, templates or missing data, or ask '
+              'the person to type the real values.')
+
+
+def add_note(body):
+    system = body.get('system')
+    block = {'type': 'text', 'text': CODES_NOTE}
+    if isinstance(system, list):
+        body['system'] = system + [block]
+    elif isinstance(system, str) and system:
+        body['system'] = [{'type': 'text', 'text': system}, block]
+    else:
+        body['system'] = [block]
+
+
+def now():
+    return dt.datetime.now(dt.timezone.utc).isoformat()
+
+
+def digest(key):
+    return hashlib.sha256(key.encode()).hexdigest()
+
+
+def write_private(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w') as f:
+        f.write(data)
+
+
+class Keys:
+    """IO keys live only as SHA-256 digests in keys.json: {digest: {"user", "mode", "budget_usd"}}."""
+
+    def __init__(self, path=CONFIG / 'keys.json'):
+        self.path = path
+
+    def load(self):
+        try:
+            return json.loads(self.path.read_text())
+        except (OSError, ValueError):
+            return {}
+
+    def lookup(self, key):
+        return self.load().get(digest(key)) if key else None
+
+    def issue(self, user, mode='protect', budget_usd=5.0):
+        key = 'io-' + secrets.token_urlsafe(24)
+        keys = self.load()
+        keys[digest(key)] = {'user': user, 'mode': mode, 'budget_usd': budget_usd, 'issued': now()}
+        write_private(self.path, json.dumps(keys, indent=1))
+        return key
+
+
+class Usage:
+    """Token counts per user, read from the usage fields of each response. Content is never recorded."""
+
+    def __init__(self, path):
+        self.path, self.lock = path, threading.Lock()
+
+    def add(self, user, model, usage):
+        with self.lock:
+            path = self.path / user / 'usage.jsonl'
+            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            with os.fdopen(fd, 'a') as f:
+                f.write(json.dumps({'time': now(), 'model': model, **usage}) + '\n')
+
+    def spent_usd(self, user):
+        # Rough: priced per model from PRICES; unknown models count at the highest price.
+        total = 0.0
+        try:
+            for line in (self.path / user / 'usage.jsonl').read_text().splitlines():
+                r = json.loads(line)
+                pin, pout = PRICES.get(r.get('model'), (15.0, 75.0))
+                total += (r.get('input_tokens', 0) * pin + r.get('output_tokens', 0) * pout) / 1e6
+        except OSError:
+            pass
+        return total
+
+
+PRICES = {'anthropic/claude-sonnet-5.5': (2.0, 10.0), 'anthropic/claude-haiku-5.5': (0.1, 0.5),
+          'deepseek/deepseek-v4.1-flash': (0.05, 0.57)}  # USD per million tokens, OpenRouter list prices 2026-11-30
+
+
+class UsageTap:
+    """Wraps the handler's output stream and picks usage numbers out of JSON or SSE replies as they pass."""
+
+    def __init__(self, raw):
+        self.raw, self.buf, self.usage, self.model = raw, b'', {}, None
+
+    def write(self, data):
+        self.buf = (self.buf + data)[-200000:]
+        return self.raw.write(data)
+
+    def flush(self):
+        return self.raw.flush()
+
+    def harvest(self):
+        text = self.buf.decode('utf-8', 'replace')
+        for chunk in text.replace('\r\n', '\n').split('\n'):
+            chunk = chunk[5:].strip() if chunk.startswith('data:') else chunk.strip()
+            if not chunk.startswith('{'):
+                continue
+            try:
+                obj = json.loads(chunk)
+            except ValueError:
+                continue
+            for u in (obj.get('usage'), (obj.get('message') or {}).get('usage')):
+                if isinstance(u, dict):
+                    for k in ('input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens'):
+                        if isinstance(u.get(k), int):
+                            self.usage[k] = max(self.usage.get(k, 0), u[k])
+        return self.usage
+
+
+class Gateway:
+    def __init__(self, raw_log=False):
+        self.keys = Keys()
+        self.usage = Usage(DATA)
+        self.raw_log = raw_log
+        self.proxies = {}
+        self.workspaces = {}
+        self.lock = threading.Lock()
+        self.upstream_key = json.loads(UPSTREAM_KEY_FILE.read_text())['api_key']
+
+    def workspace(self, user):
+        if not re.fullmatch(r'[a-z0-9_-]{1,40}', user or ''):
+            raise KeyError('Unknown user')
+        with self.lock:
+            if user not in self.workspaces:
+                root = DATA / user / 'workspace'
+                if not root.exists():
+                    raise KeyError('Unknown user')
+                self.workspaces[user] = ioservice.Workspace(root)
+            return self.workspaces[user]
+
+    def proxy(self, user):
+        with self.lock:
+            if user not in self.proxies:
+                ws = DATA / user / 'workspace'
+                ws.mkdir(parents=True, exist_ok=True, mode=0o700)
+                self.proxies[user] = ccproxy.Proxy(ws, UPSTREAM, wire_log=True)
+            return self.proxies[user]
+
+    def log(self, user, entry):
+        path = DATA / (user or '_anon') / 'gateway.jsonl'
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        with os.fdopen(fd, 'a') as f:
+            f.write(json.dumps(entry) + '\n')
+
+    @staticmethod
+    def send(h, status, obj):
+        data = json.dumps(obj).encode()
+        h.send_response(status)
+        h.send_header('Content-Type', 'application/json')
+        h.send_header('Content-Length', str(len(data)))
+        h.end_headers()
+        h.wfile.write(data)
+
+    def handle(self, h):
+        path = urlsplit(h.path).path.rstrip('/') or '/'
+        entry = {'time': now(), 'method': h.command, 'path': path,
+                 'ua': h.headers.get('User-Agent', '')[:80], 'beta': h.headers.get('anthropic-beta', '')}
+        if path == '/health':
+            return self.send(h, 200, {'ok': True})
+        if path.split('/')[1:2] and path.split('/')[1] in ('consent', 'm', 'x'):
+            if ioservice.handle_public(self, h, path):
+                return self.log(None, {**entry, 'path': '/' + path.split('/')[1], 'status': 'public'})
+        auth = h.headers.get('Authorization', '')
+        key = auth[7:].strip() if auth.lower().startswith('bearer ') else h.headers.get('x-api-key', '').strip()
+        who = self.keys.lookup(key)
+        if not who:
+            entry['status'] = 401
+            self.log(None, entry)
+            return self.send(h, 401, {'type': 'error', 'error': {'type': 'authentication_error',
+                                                                 'message': 'Unknown IO key'}})
+        user = who['user']
+        if path.startswith('/io/'):
+            ioservice.handle_api(self, h, user, path, PUBLIC_URL)
+            return self.log(user, {**entry, 'status': 'io'})
+        if path == '/v1/models':
+            entry['status'] = 200
+            self.log(user, entry)
+            return self.send(h, 200, {'data': [{'type': 'model', 'id': m['id'], 'display_name': m['display_name'],
+                                                'created_at': '2026-11-01T00:00:00Z'} for m in MODELS],
+                                      'has_more': False, 'first_id': MODELS[0]['id'], 'last_id': MODELS[-1]['id']})
+        if path not in ('/v1/messages', '/v1/messages/count_tokens') or h.command != 'POST':
+            entry['status'] = 404
+            self.log(user, entry)
+            return self.send(h, 404, {'type': 'error', 'error': {'type': 'not_found_error',
+                                                                 'message': 'Not offered by IO'}})
+        length = int(h.headers.get('Content-Length', '0') or 0)
+        body = h.rfile.read(length) if length else b''
+        try:
+            obj = json.loads(body or b'{}')
+        except ValueError:
+            return self.send(h, 400, {'type': 'error', 'error': {'type': 'invalid_request_error', 'message': 'Bad JSON'}})
+        entry['model_asked'] = obj.get('model')
+        if obj.get('model') not in ALLOWED_MODELS:
+            obj['model'] = MODELS[0]['id']
+        entry['model'] = obj['model']
+        if path in ('/v1/messages', '/v1/messages/count_tokens') and who.get('mode', 'protect') == 'protect':
+            if path == '/v1/messages':
+                add_note(obj)
+            if isinstance(obj.get('tools'), list):
+                obj['tools'] = [t for t in obj['tools'] if t.get('name') not in WITHHELD_TOOLS]
+            entry['images_withheld'] = withhold_images(obj.get('messages', []))
+        if path == '/v1/messages':
+            spent = self.usage.spent_usd(user)
+            if spent >= who.get('budget_usd', 5.0):
+                entry['status'] = 402
+                self.log(user, entry)
+                return self.send(h, 402, {'type': 'error', 'error': {'type': 'billing_error',
+                                                                     'message': 'Your IO budget is used up.'}})
+        if self.raw_log:  # what Desktop sent, before masking (synthetic data only; owner-only files)
+            write_private(DATA / user / 'raw-wire' / (dt.datetime.now().strftime('%H%M%S-') + secrets.token_hex(3)
+                                                       + '.json'), json.dumps({'headers': {
+                k: v for k, v in h.headers.items() if k.lower() not in ('authorization', 'x-api-key')},
+                'path': path, 'body': obj}, ensure_ascii=False))
+        # Hand over to the masking proxy with the upstream credential in place of the IO key.
+        body = json.dumps(obj, ensure_ascii=False).encode()
+        for k in ('Authorization', 'x-api-key', 'Content-Length'):
+            del h.headers[k]
+        h.headers['Authorization'] = 'Bearer ' + self.upstream_key
+        h.headers['Content-Length'] = str(len(body))
+        h.rfile = _io.BytesIO(body)
+        h.path = path
+        tap = UsageTap(h.wfile)
+        h.wfile = tap
+        proxy = self.proxy(user) if who.get('mode', 'protect') == 'protect' else None
+        if proxy is None:
+            raise NotImplementedError('pass-through mode')
+        proxy.handle(h)
+        usage = tap.harvest()
+        if usage and path == '/v1/messages':
+            self.usage.add(user, obj['model'], usage)
+        entry.update(status='done', usage=usage)
+        self.log(user, entry)
+
+    def handler(self):
+        gw = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+
+            def log_message(self, *a):
+                pass
+
+            def go(self):
+                try:
+                    gw.handle(self)
+                except Exception as e:  # never echo request content
+                    gw.log(None, {'time': now(), 'error': type(e).__name__})
+                    try:
+                        gw.send(self, 500, {'type': 'error', 'error': {'type': 'api_error', 'message': 'Gateway error'}})
+                    except OSError:
+                        pass
+                    self.close_connection = True
+
+            do_GET = do_POST = do_HEAD = do_PUT = do_DELETE = go
+
+        return Handler
+
+
+def main():
+    p = argparse.ArgumentParser()
+    sub = p.add_subparsers(dest='cmd')
+    s = sub.add_parser('serve')
+    s.add_argument('--port', type=int, default=8870)
+    s.add_argument('--host', default='127.0.0.1')
+    s.add_argument('--raw-log', action='store_true')
+    k = sub.add_parser('issue-key')
+    k.add_argument('user')
+    k.add_argument('--budget-usd', type=float, default=5.0)
+    k.add_argument('--out', help='write the key to this file (0600) instead of printing it')
+    a = p.parse_args()
+    if a.cmd == 'issue-key':
+        key = Keys().issue(a.user, budget_usd=a.budget_usd)
+        if a.out:
+            write_private(Path(a.out), key)
+            print('key written to', a.out)
+        else:
+            print(key)
+        return
+    os.environ.setdefault('IDLI_SCANNER', 'https://privacy.idli.cc/scan')
+    gw = Gateway(raw_log=a.raw_log)
+    with ThreadingHTTPServer((a.host, a.port), gw.handler()) as srv:
+        print(f'IO gateway on http://{a.host}:{a.port}', flush=True)
+        srv.serve_forever()
+
+
+if __name__ == '__main__':
+    main()

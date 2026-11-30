@@ -1,0 +1,46 @@
+{
+  "inferenceProvider": "gateway",
+  "deploymentMode": "3p",
+  "inferenceGatewayBaseUrl": "http://127.0.0.1:8871",
+  "inferenceCredentialKind": "helper-script",
+  "inferenceCredentialHelper": "/home/beeps/src/github.com/bprashanth/lockstock/desktop/io-key-helper",
+  "inferenceModels": [
+    "anthropic/claude-sonnet-5.5",
+    "anthropic/claude-haiku-5.5",
+    {
+      "name": "deepseek/deepseek-v4.1-flash",
+      "behavesAs": "claude-haiku-5-5",
+      "labelOverride": "DeepSeek V4.1 Flash (open weights)"
+    }
+  ],
+  "disableNonessentialTelemetry": true,
+  "disableEssentialTelemetry": true,
+  "disableAutoUpdates": true,
+  "isClaudeCodeForDesktopEnabled": false,
+  "managedMcpServers": [
+    {
+      "name": "io",
+      "transport": "stdio",
+      "command": "/usr/bin/python3",
+      "args": [
+        "-I",
+        "/home/beeps/src/github.com/bprashanth/lockstock/mcp/io_mcp.py"
+      ],
+      "env": {
+        "IO_URL": "http://127.0.0.1:8871"
+      },
+      "defaultState": "on",
+      "toolTimeoutSec": 600,
+      "toolPolicy": {
+        "io_open": "allow",
+        "io_read": "allow",
+        "io_execute": "allow",
+        "io_publish": "ask",
+        "io_export": "allow"
+      }
+    }
+  ],
+  "disabledBuiltinTools": [
+    "Bash"
+  ]
+}
