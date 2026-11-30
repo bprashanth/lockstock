@@ -1,0 +1,317 @@
+#!/usr/bin/env python3
+"""Regression and privacy tests for the IO gateway, IO service and MCP, against a fake upstream and fake scanner.
+
+Run: ../io/desktop/.venv/bin/python -m unittest tests/test_gateway.py   (from the lockstock folder)
+Nothing here reaches the internet. The fake upstream records every body the gateway would have sent out.
+"""
+import http.client
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+PY = sys.executable
+FIXTURE = ROOT / 'tests' / 'fixtures' / 'household_survey.xlsx'
+PRIVATE = json.loads((ROOT / 'tests' / 'fixtures' / 'household_survey.private.json').read_text())
+SENT = []  # bodies the fake upstream received
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(('127.0.0.1', 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+class Fake(BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+
+    def log_message(self, *a):
+        pass
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
+        if self.path == '/scan':  # fake GLiNER: capitalised word pairs are names
+            text = json.loads(body)['text']
+            spans = [[m.start(), m.end(), 'person_name', .95] for m in re.finditer(r'\b[A-Z][a-z]+ [A-Z][a-z]+\b', text)]
+            return self.reply(200, 'application/json', json.dumps({'spans': spans}).encode())
+        obj = json.loads(body)
+        SENT.append({'auth': self.headers.get('Authorization'), 'body': obj})
+        last = obj['messages'][-1]['content']
+        last = last if isinstance(last, str) else ' '.join(b.get('text', '') for b in last if isinstance(b, dict))
+        echo = 'You said: ' + last
+        if obj.get('stream'):
+            events = [{'type': 'message_start', 'message': {'id': 'm', 'type': 'message', 'role': 'assistant',
+                                                             'content': [], 'model': obj['model'],
+                                                             'usage': {'input_tokens': 10, 'output_tokens': 0}}},
+                      {'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'text', 'text': ''}}]
+            for i in range(0, len(echo), 3):  # 3-character chunks split codes across events
+                events.append({'type': 'content_block_delta', 'index': 0,
+                               'delta': {'type': 'text_delta', 'text': echo[i:i + 3]}})
+            events += [{'type': 'content_block_stop', 'index': 0},
+                       {'type': 'message_delta', 'delta': {'stop_reason': 'end_turn'}, 'usage': {'output_tokens': 5}},
+                       {'type': 'message_stop'}]
+            data = ''.join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events).encode()
+            return self.reply(200, 'text/event-stream', data)
+        out = {'id': 'm', 'type': 'message', 'role': 'assistant', 'model': obj['model'],
+               'content': [{'type': 'text', 'text': echo}], 'usage': {'input_tokens': 10, 'output_tokens': 5}}
+        return self.reply(200, 'application/json', json.dumps(out).encode())
+
+    def reply(self, status, ctype, data):
+        self.send_response(status)
+        self.send_header('Content-Type', ctype)
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+class GatewayTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = Path(tempfile.mkdtemp(prefix='lockstock-test-'))
+        cls.fake_port = free_port()
+        cls.fake = ThreadingHTTPServer(('127.0.0.1', cls.fake_port), Fake)
+        threading.Thread(target=cls.fake.serve_forever, daemon=True).start()
+        (cls.tmp / 'upstream.json').write_text(json.dumps({'api_key': 'UPSTREAM-SECRET'}))
+        cls.port = free_port()
+        cls.env = {**os.environ, 'LOCKSTOCK_CONFIG': str(cls.tmp / 'config'), 'LOCKSTOCK_DATA': str(cls.tmp / 'data'),
+                   'LOCKSTOCK_UPSTREAM': f'http://127.0.0.1:{cls.fake_port}',
+                   'LOCKSTOCK_UPSTREAM_KEY_FILE': str(cls.tmp / 'upstream.json'),
+                   'IDLI_SCANNER': f'http://127.0.0.1:{cls.fake_port}/scan', 'HOME': str(cls.tmp),
+                   'LOCKSTOCK_PUBLIC_URL': f'http://127.0.0.1:{cls.port}'}
+        out = subprocess.run([PY, '-I', str(ROOT / 'gateway' / 'gateway.py'), 'issue-key', 'alice',
+                              '--out', str(cls.tmp / 'alice.key')], env=cls.env, capture_output=True, text=True)
+        assert out.returncode == 0, out.stderr
+        cls.key = (cls.tmp / 'alice.key').read_text()
+        subprocess.run([PY, '-I', str(ROOT / 'gateway' / 'gateway.py'), 'issue-key', 'broke', '--budget-usd', '0',
+                        '--out', str(cls.tmp / 'broke.key')], env=cls.env, check=True, capture_output=True)
+        cls.proc = subprocess.Popen([PY, '-I', str(ROOT / 'gateway' / 'gateway.py'), 'serve', '--port', str(cls.port)],
+                                    env=cls.env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        for _ in range(50):
+            try:
+                urllib.request.urlopen(f'http://127.0.0.1:{cls.port}/health', timeout=1)
+                break
+            except OSError:
+                time.sleep(.2)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.proc.terminate()
+        cls.proc.wait(5)
+        cls.fake.shutdown()
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    # ---------- helpers ----------
+    def req(self, method, path, body=None, key=None, raw=None, headers=None):
+        c = http.client.HTTPConnection('127.0.0.1', self.port, timeout=60)
+        data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
+        h = {'Content-Type': 'application/json', **({'Authorization': 'Bearer ' + key} if key else {}), **(headers or {})}
+        c.request(method, path, body=data, headers=h)
+        r = c.getresponse()
+        out = r.status, dict(r.getheaders()), r.read()
+        c.close()
+        return out
+
+    def ask(self, messages, stream=True, extra=None):
+        body = {'model': 'anthropic/claude-sonnet-5.5', 'max_tokens': 50, 'stream': stream, 'messages': messages,
+                **(extra or {})}
+        SENT.clear()
+        status, headers, data = self.req('POST', '/v1/messages', body, self.key)
+        text = ''
+        if stream:
+            for line in data.decode().splitlines():
+                if line.startswith('data:'):
+                    e = json.loads(line[5:])
+                    if e.get('type') == 'content_block_delta':
+                        text += e['delta'].get('text', '')
+        else:
+            text = json.loads(data)['content'][0]['text'] if status == 200 else data.decode()
+        return status, text, (SENT[-1]['body'] if SENT else None)
+
+    def upload_and_approve(self):
+        s, _, d = self.req('POST', '/io/datasets', key=self.key, raw=FIXTURE.read_bytes(),
+                           headers={'X-IO-Filename': 'household_survey.xlsx'})
+        st = json.loads(d)
+        if not st['approved']:
+            url = st['_url'].split(str(self.port), 1)[1]
+            s, _, page = self.req('GET', url)
+            self.assertEqual(s, 200)
+            boxes = re.findall(r"name='hide' value='([^']+)' checked", page.decode())
+            form = '&'.join(['action=approve'] + ['hide=' + urllib.request.quote(b) for b in boxes])
+            s, _, _ = self.req('POST', url, raw=form.encode(), headers={'Content-Type': 'application/x-www-form-urlencoded'})
+            self.assertEqual(s, 200)
+        return st['dataset']
+
+    def leaked(self, body, values):
+        text = json.dumps(body, ensure_ascii=False).lower()
+        return [v for v in values if str(v).lower() in text]
+
+    # ---------- tests ----------
+    def test_01_unknown_key_refused(self):
+        s, _, _ = self.req('POST', '/v1/messages', {'model': 'x', 'messages': []}, 'io-wrong')
+        self.assertEqual(s, 401)
+
+    def test_02_upstream_key_swapped_and_models(self):
+        self.ask([{'role': 'user', 'content': 'hello'}])
+        self.assertEqual(SENT[-1]['auth'], 'Bearer UPSTREAM-SECRET')
+        s, _, d = self.req('GET', '/v1/models', key=self.key)
+        self.assertIn('anthropic/claude-sonnet-5.5', [m['id'] for m in json.loads(d)['data']])
+
+    def test_03_typed_name_and_phone_masked_and_restored_in_stream(self):
+        s, text, sent = self.ask([{'role': 'user', 'content': 'Call Meera Kulkarni on 9876501234 today'}])
+        self.assertEqual(s, 200)
+        self.assertEqual(self.leaked(sent, ['Meera Kulkarni', '9876501234']), [])
+        self.assertIn('NAME_', json.dumps(sent))
+        self.assertIn('Meera Kulkarni', text)  # restored across 3-character chunk boundaries
+        self.assertIn('9876501234', text)
+
+    def test_04_history_stays_coded(self):
+        # The person's screen showed the real name; when the history is sent again it must be coded again.
+        s, text, sent = self.ask([{'role': 'user', 'content': 'Call Meera Kulkarni on 9876501234 today'},
+                                  {'role': 'assistant', 'content': 'I will remind you to call Meera Kulkarni.'},
+                                  {'role': 'user', 'content': 'And what number?'}], stream=False)
+        self.assertEqual(self.leaked(sent, ['Meera Kulkarni', '9876501234']), [])
+
+    def test_05_images_withheld_and_screenshot_tools_removed(self):
+        img = {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png', 'data': 'iVBORw0KGgo='}}
+        tools = [{'name': 'mcp__cowork__screenshot_artifact', 'input_schema': {'type': 'object'}},
+                 {'name': 'Read', 'input_schema': {'type': 'object'}}]
+        s, text, sent = self.ask([{'role': 'user', 'content': [img, {'type': 'text', 'text': 'what is this'}]}],
+                                 extra={'tools': tools})
+        self.assertNotIn('iVBORw0KGgo', json.dumps(sent))
+        self.assertEqual([t['name'] for t in sent['tools']], ['Read'])
+
+    def test_06_direct_read_of_attachment_withheld(self):
+        msgs = [{'role': 'user', 'content': 'look at the file'},
+                {'role': 'assistant', 'content': [{'type': 'tool_use', 'id': 't1', 'name': 'Read',
+                                                   'input': {'file_path': '/home/x/.config/Claude-3p/s/uploads/a.csv'}}]},
+                {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 't1',
+                                              'content': 'Beneficiary,Mobile\nZubin Taraporewala,9811122233'}]}]
+        s, text, sent = self.ask(msgs, stream=False)
+        self.assertEqual(self.leaked(sent, ['Zubin', 'Taraporewala', '9811122233']), [])
+        self.assertIn('io_open', json.dumps(sent))
+
+    def test_07_dataset_needs_consent(self):
+        s, _, d = self.req('POST', '/io/datasets', key=self.key, raw=b'Name,Phone\nRavi Desai,9000000001\n',
+                           headers={'X-IO-Filename': 'x.csv'})
+        st = json.loads(d)
+        self.assertFalse(st['approved'])
+        self.assertRegex(st['review_link'], r'^LINK_\d{3}$')
+        s, _, d = self.req('POST', f"/io/datasets/{st['dataset']}/query", {'sql': 'SELECT * FROM csv'}, self.key)
+        self.assertEqual(s, 403)
+        self.assertNotIn(b'Ravi', d)
+        s, _, _ = self.req('GET', st['_url'].split(str(self.port), 1)[1].replace('t=', 't=wrong'))
+        self.assertEqual(s, 403)
+
+    def test_08_approved_dataset_is_coded_for_the_model(self):
+        ds = self.upload_and_approve()
+        s, _, d = self.req('GET', f'/io/datasets/{ds}', key=self.key)
+        everything = PRIVATE['names'] + PRIVATE['phones'] + PRIVATE['ids'] + PRIVATE['villages']
+        self.assertEqual(self.leaked(json.loads(d), everything), [])
+        # Queries run on the coded copy: computing on a hidden column can't reveal it.
+        for sql in ['SELECT "Head of household", "Phone", "Village" FROM households',
+                    'SELECT substr("Head of household", 1, 4) AS a, length("Phone") AS b, upper("Village") AS c FROM households',
+                    'SELECT string_agg("Field notes", \' \') AS notes FROM households']:
+            s, _, d = self.req('POST', f'/io/datasets/{ds}/query', {'sql': sql}, self.key)
+            self.assertEqual(s, 200, d)
+            self.assertEqual(self.leaked(json.loads(d), everything + ['Kusum Thorat', '9822014477']), [], sql)
+        # Aggregates on visible columns are real and correct.
+        s, _, d = self.req('POST', f'/io/datasets/{ds}/query',
+                           {'sql': 'SELECT count(*) AS n, round(avg("Vulnerability score"), 2) AS s FROM households'}, self.key)
+        self.assertEqual(json.loads(d)['rows'][0][0], 40)
+        # Writes and file access are refused.
+        for sql in ["COPY households TO '/tmp/x.csv'", "SELECT * FROM read_csv('/etc/passwd')", 'DROP TABLE households']:
+            s, _, d = self.req('POST', f'/io/datasets/{ds}/query', {'sql': sql}, self.key)
+            self.assertEqual(s, 400, sql)
+
+    def test_09_codes_from_the_dataset_restore_for_the_person(self):
+        ds = self.upload_and_approve()
+        s, _, d = self.req('POST', f'/io/datasets/{ds}/query',
+                           {'sql': 'SELECT "Head of household" FROM households LIMIT 1'}, self.key)
+        code = json.loads(d)['rows'][0][0]
+        self.assertRegex(code, r'^NAME_\d{3}$')
+        s, text, sent = self.ask([{'role': 'user', 'content': f'Tell me about {code}'}])
+        self.assertIn(PRIVATE['names'][0], text)
+        self.assertNotIn(PRIVATE['names'][0], json.dumps(sent))
+
+    def test_10_mini_publish_restore_and_lockdown(self):
+        ds = self.upload_and_approve()
+        s, _, d = self.req('POST', f'/io/datasets/{ds}/query',
+                           {'sql': 'SELECT "Head of household" FROM households LIMIT 1'}, self.key)
+        code = json.loads(d)['rows'][0][0]
+        page = f'<html><body><h1>{code}</h1><script>fetch("./data/{ds}.json")</script></body></html>'
+        s, _, d = self.req('POST', '/io/minis', {'title': 'Test Mini', 'html': page, 'datasets': [ds]}, self.key)
+        res = json.loads(d)
+        self.assertRegex(res['link'], r'^LINK_\d{3}$')
+        path = res['_url'].split(str(self.port), 1)[1]
+        s, h, body = self.req('GET', path)
+        self.assertIn(PRIVATE['names'][0].encode(), body)
+        self.assertIn("default-src 'none'", h.get('Content-Security-Policy', ''))
+        cookie = h['Set-Cookie'].split(';')[0]
+        base = path.split('?')[0]
+        s, _, d = self.req('GET', f'{base}data/{ds}.json', headers={'Cookie': cookie})
+        self.assertEqual(s, 200)
+        self.assertIn(PRIVATE['phones'][0], d.decode())
+        s, _, _ = self.req('GET', f'{base}data/{ds}.json')
+        self.assertNotEqual(s, 200)
+        # A new version keeps the link.
+        s, _, d = self.req('POST', '/io/minis', {'title': 'Test Mini', 'html': page + '<p>v2</p>', 'datasets': [ds]}, self.key)
+        self.assertEqual(json.loads(d)['_url'], res['_url'])
+        self.assertEqual(json.loads(d)['version'], 2)
+        # The secret link itself is coded if it ever heads to the model.
+        s, text, sent = self.ask([{'role': 'user', 'content': 'open ' + res['_url']}])
+        self.assertNotIn(res['_url'].split('t=')[1], json.dumps(sent))
+
+    def test_11_export_has_real_values_model_gets_only_a_code(self):
+        ds = self.upload_and_approve()
+        s, _, d = self.req('POST', '/io/exports', {'dataset': ds, 'title': 'Top households',
+                                                   'sql': 'SELECT "Head of household", "Phone" FROM households'}, self.key)
+        res = json.loads(d)
+        self.assertRegex(res['link'], r'^LINK_\d{3}$')
+        s, _, data = self.req('GET', res['_url'].split(str(self.port), 1)[1])
+        self.assertEqual(s, 200)
+        f = self.tmp / 'export.xlsx'
+        f.write_bytes(data)
+        from openpyxl import load_workbook
+        cells = {str(c.value) for row in load_workbook(f).active.iter_rows() for c in row}
+        self.assertIn(PRIVATE['names'][0], cells)
+        token = res['_url'].split('/x/alice/')[1].split('/')[0]
+        s, _, _ = self.req('GET', f'/x/alice/{token}/..%2F..%2Fvault%2Fsession.json')
+        self.assertEqual(s, 404)
+
+    def test_12_budget(self):
+        key = (self.tmp / 'broke.key').read_text()
+        s, _, d = self.req('POST', '/v1/messages', {'model': 'anthropic/claude-sonnet-5.5', 'max_tokens': 5,
+                                                    'messages': [{'role': 'user', 'content': 'hi'}]}, key)
+        self.assertEqual(s, 402)
+        self.assertEqual(json.loads(d)['error']['type'], 'billing_error')
+
+    def test_13_mcp_hides_secret_links_from_the_model(self):
+        env = {**self.env, 'IO_URL': f'http://127.0.0.1:{self.port}', 'IO_KEY_FILE': str(self.tmp / 'alice.key'),
+               'IO_CONSENT_WAIT_SEC': '0', 'PATH': '/nonexistent'}  # no browser to open
+        f = self.tmp / 'new.csv'
+        f.write_text('Name,Phone\nFarida Contractor,9333344444\n')
+        msgs = [{'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {}},
+                {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call', 'params': {'name': 'io_open', 'arguments': {'path': str(f)}}}]
+        out = subprocess.run([PY, '-I', str(ROOT / 'mcp' / 'io_mcp.py')], input='\n'.join(map(json.dumps, msgs)) + '\n',
+                             env=env, capture_output=True, text=True, timeout=60).stdout
+        res = json.loads(out.splitlines()[1])['result']['content'][0]['text']
+        self.assertIn('LINK_', res)
+        self.assertNotIn('t=', res)
+        self.assertNotIn('Farida', res)
+
+
+if __name__ == '__main__':
+    unittest.main()

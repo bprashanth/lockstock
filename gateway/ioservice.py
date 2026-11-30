@@ -14,7 +14,7 @@ import re
 import secrets
 import threading
 from pathlib import Path
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, quote, unquote
 
 from lib import privacy  # io/desktop/lib, put on sys.path by gateway.py
 from lib.privacy_engine.pseudonymize import PseudonymMap, TOKEN_RE, normalise
@@ -369,13 +369,15 @@ def handle_public(gw, h, path):
                              cookie=f'io_mini={t}; Path=/m/{parts[1]}/{parts[2]}/; HttpOnly; SameSite=Strict')
         if parts[0] == 'x' and len(parts) == 4:  # /x/<user>/<token>/<name>
             ws = gw.workspace(parts[1])
+            parts[3] = unquote(parts[3])
             f = ws.root / 'exports' / parts[2] / parts[3]
-            if not re.fullmatch(r'[\w-]{20,}', parts[2]) or not f.is_file():
+            if (not re.fullmatch(r'[\w-]{20,}', parts[2]) or not f.is_file()
+                    or f.resolve().parent != (ws.root / 'exports' / parts[2]).resolve()):
                 return send_html(h, 404, done_page('Not found.'))
             data = f.read_bytes()
             h.send_response(200)
             h.send_header('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
-            h.send_header('Content-Disposition', f'attachment; filename="{parts[3]}"')
+            h.send_header('Content-Disposition', f"attachment; filename*=UTF-8''{quote(parts[3])}")
             h.send_header('Content-Length', str(len(data)))
             h.end_headers()
             h.wfile.write(data)
@@ -447,7 +449,7 @@ def handle_api(gw, h, user, path, base_url):
             if not ws.approved(ds):
                 return send_json(h, 403, status(ws, ds, user, base_url))
             token, name, nrows = ws.export(ds, str(body.get('sql', '')), str(body.get('title', 'Export')))
-            url = f'{base_url}/x/{user}/{token}/{name}'
+            url = f'{base_url}/x/{user}/{token}/{quote(name)}'
             return send_json(h, 200, {'link': ws.link_code(url), '_url': url, 'rows': nrows,
                                       'note': 'Give the person the link code exactly as written; they see the real link.'})
     except PermissionError as e:

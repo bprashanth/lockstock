@@ -30,13 +30,36 @@ import ioservice  # noqa: E402
 
 CONFIG = Path(os.environ.get('LOCKSTOCK_CONFIG', Path.home() / '.config' / 'lockstock'))
 DATA = Path(os.environ.get('LOCKSTOCK_DATA', Path.home() / 'lockstock-data'))
-UPSTREAM_KEY_FILE = Path.home() / '.config' / 'idlisseus' / 'openrouter.json'
-UPSTREAM = 'https://openrouter.ai/api'
+UPSTREAM_KEY_FILE = Path(os.environ.get('LOCKSTOCK_UPSTREAM_KEY_FILE', Path.home() / '.config' / 'idlisseus' / 'openrouter.json'))
+UPSTREAM = os.environ.get('LOCKSTOCK_UPSTREAM', 'https://openrouter.ai/api')
 PUBLIC_URL = os.environ.get('LOCKSTOCK_PUBLIC_URL', 'http://127.0.0.1:8871').rstrip('/')
 
 # Tools the model is never offered in protected mode: they send pictures of the screen, and pictures can't be masked.
 WITHHELD_TOOLS = {'mcp__cowork__screenshot_artifact', 'mcp__cowork__screenshot_file_preview'}
 IMAGE_NOTE = '[An image was withheld by IO privacy: pictures can hold private values that codes cannot cover.]'
+
+
+UPLOAD_NOTE = ('[Withheld by IO privacy: attached files are opened only through io_open, which asks the person '
+               'what to share. Call io_open with this file path.]')
+READ_TOOLS = {'Read', 'Grep', 'NotebookRead'}
+
+
+def withhold_uploads(messages):
+    """Fail closed on attachments: the result of any local read of a file in Desktop's uploads folder is replaced
+    with a note, whatever the model chose to do. Returns the count."""
+    ids = set()
+    for m in messages:
+        for b in m.get('content', []) if isinstance(m.get('content'), list) else []:
+            if isinstance(b, dict) and b.get('type') == 'tool_use' and b.get('name') in READ_TOOLS:
+                if '/uploads/' in json.dumps(b.get('input', {})).replace('\\\\', '/'):
+                    ids.add(b.get('id'))
+    n = 0
+    for m in messages:
+        for b in m.get('content', []) if isinstance(m.get('content'), list) else []:
+            if isinstance(b, dict) and b.get('type') == 'tool_result' and b.get('tool_use_id') in ids:
+                b['content'] = [{'type': 'text', 'text': UPLOAD_NOTE}]
+                n += 1
+    return n
 
 
 def withhold_images(node):
@@ -274,6 +297,7 @@ class Gateway:
             if isinstance(obj.get('tools'), list):
                 obj['tools'] = [t for t in obj['tools'] if t.get('name') not in WITHHELD_TOOLS]
             entry['images_withheld'] = withhold_images(obj.get('messages', []))
+            entry['uploads_withheld'] = withhold_uploads(obj.get('messages', []))
         if path == '/v1/messages':
             spent = self.usage.spent_usd(user)
             if spent >= who.get('budget_usd', 5.0):
