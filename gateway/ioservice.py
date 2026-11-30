@@ -39,6 +39,18 @@ def now():
     return dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds')
 
 
+def profile(series, vault, ws):
+    """How a column is made up, so code written against the samples handles the odd cells too."""
+    import pandas as pd
+    vals = series.astype(str).str.strip()
+    vals = vals[(vals != '') & (vals.str.lower() != 'nan') & (vals.str.lower() != 'none')]
+    num = pd.to_numeric(vals, errors='coerce')
+    out = {'numbers': int(num.notna().sum()), 'text': int(num.isna().sum()), 'empty': int(len(series) - len(vals))}
+    if out['numbers'] and out['text']:
+        out['text_examples'] = [ws.mask_value(v, vault) for v in list(dict.fromkeys(vals[num.isna()]))[:3]]
+    return out
+
+
 def table_name(sheet):
     name = re.sub(r'[^a-z0-9]+', '_', sheet.lower()).strip('_') or 'sheet'
     return name if not name[0].isdigit() else 't_' + name
@@ -155,10 +167,12 @@ class Workspace:
             cols = [str(c) for c in frame.columns]
             rows = [[self.mask_value(jsonable(v), vault) for v in row] for row in frame.head(sample).itertuples(index=False)]
             sheets.append({'sheet': sheet, 'table': table_name(sheet), 'rows': len(frame),
-                           'columns': [{'name': c, 'coded': c in hidden} for c in cols], 'sample_rows': rows})
+                           'columns': [{'name': c, 'coded': c in hidden, **profile(frame[c], vault, self)} for c in cols],
+                           'sample_rows': rows})
         return {'dataset': ds, 'file': meta['file'], 'sheets': sheets,
-                'note': 'Coded columns hold codes (NAME_001...). Use codes as-is in SQL; IO matches them to the real '
-                        'values when it runs the query, and codes them again in the results.'}
+                'note': 'Coded columns hold codes (NAME_001...): use them as-is in SQL and in pages. Each column lists '
+                        'how many cells are numbers, text and empty; where numbers and text mix (text_examples), '
+                        'clean the text before calculating or those cells will drop out.'}
 
     # ---------- private queries ----------
     def query(self, ds, sql, mask=True):
@@ -209,6 +223,15 @@ class Workspace:
             vault = self.vault()
             rows = [[self.mask_value(v, vault) for v in r] for r in rows]
         return {'columns': cols, 'rows': rows, 'truncated': more}
+
+    def link_code(self, url):
+        """A secret link becomes a vault value with its own code (LINK_001). The model only ever handles the code;
+        the gateway shows the person the real link, and codes the link again if it ever heads back out."""
+        with privacy.session_lock(self.root):
+            full = privacy._session_map(self.root)
+            code = full.token(url, 'link')
+            privacy._save(full)
+        return code
 
     def restore(self, text):
         full = privacy._session_map(self.root)
@@ -329,6 +352,8 @@ def handle_public(gw, h, path):
             return send_html(h, 200, consent_page(ws, parts[2], t, ws.suggestions(parts[2])))
         if parts[0] == 'm' and len(parts) >= 3:  # /m/<user>/<slug>/[data/<dataset>.json]?t=...
             ws = gw.workspace(parts[1])
+            cookie = re.search(r'(?:^|;\s*)io_mini=([\w-]+)', h.headers.get('Cookie', ''))
+            t = t or (cookie.group(1) if cookie else '')
             meta, v, page = ws.mini(parts[2], t)
             if len(parts) == 5 and parts[3] == 'data':  # data source substitution: real rows for approved datasets
                 ds = parts[4].removesuffix('.json')
@@ -339,7 +364,9 @@ def handle_public(gw, h, path):
                     out[table_name(sheet)] = ws.query(ds, f'SELECT * FROM "{table_name(sheet)}"', mask=False)
                 return send_json(h, 200, out)
             page = ws.restore(page)
-            return send_html(h, 200, page, csp=True)
+            # The link's secret, kept for this mini's own data calls only (path-scoped, not readable by scripts).
+            return send_html(h, 200, page, csp=True,
+                             cookie=f'io_mini={t}; Path=/m/{parts[1]}/{parts[2]}/; HttpOnly; SameSite=Strict')
         if parts[0] == 'x' and len(parts) == 4:  # /x/<user>/<token>/<name>
             ws = gw.workspace(parts[1])
             f = ws.root / 'exports' / parts[2] / parts[3]
@@ -364,9 +391,11 @@ CSP = ("default-src 'none'; script-src 'unsafe-inline' 'self'; style-src 'unsafe
        "connect-src 'self'; font-src 'self' data:; form-action 'none'; base-uri 'none'; frame-ancestors 'none'")
 
 
-def send_html(h, status, page, csp=False):
+def send_html(h, status, page, csp=False, cookie=None):
     data = page.encode()
     h.send_response(status)
+    if cookie:
+        h.send_header('Set-Cookie', cookie)
     h.send_header('Content-Type', 'text/html; charset=utf-8')
     h.send_header('Content-Length', str(len(data)))
     h.send_header('Cache-Control', 'no-store')
@@ -409,14 +438,18 @@ def handle_api(gw, h, user, path, base_url):
             return send_json(h, 200, ws.query(parts[1], str(body.get('sql', ''))))
         if parts == ['minis']:
             slug, v, token = ws.publish(str(body.get('title', 'Mini')), str(body.get('html', '')), body.get('datasets') or [])
-            return send_json(h, 200, {'url': f'{base_url}/m/{user}/{slug}/?t={token}', 'version': v,
-                                      'data_url_pattern': f'./data/<dataset>.json?t={token}'})
+            url = f'{base_url}/m/{user}/{slug}/?t={token}'
+            return send_json(h, 200, {'link': ws.link_code(url), '_url': url, 'version': v,
+                                      'note': 'Give the person the link code exactly as written; they see the real '
+                                              'link. Same title next time means a new version at the same link.'})
         if parts == ['exports']:
             ds = str(body.get('dataset', ''))
             if not ws.approved(ds):
                 return send_json(h, 403, status(ws, ds, user, base_url))
             token, name, nrows = ws.export(ds, str(body.get('sql', '')), str(body.get('title', 'Export')))
-            return send_json(h, 200, {'url': f'{base_url}/x/{user}/{token}/{name}', 'rows': nrows})
+            url = f'{base_url}/x/{user}/{token}/{name}'
+            return send_json(h, 200, {'link': ws.link_code(url), '_url': url, 'rows': nrows,
+                                      'note': 'Give the person the link code exactly as written; they see the real link.'})
     except PermissionError as e:
         return send_json(h, 403, {'error': str(e)})
     except KeyError:
@@ -435,5 +468,5 @@ def status(ws, ds, user, base_url):
     meta = ws.meta(ds)
     if ws.approved(ds):
         return {'dataset': ds, 'file': meta['file'], 'approved': True, **ws.describe(ds)}
-    return {'dataset': ds, 'file': meta['file'], 'approved': False,
-            'consent_url': f"{base_url}/consent/{user}/{ds}?t={meta['token']}"}
+    url = f"{base_url}/consent/{user}/{ds}?t={meta['token']}"
+    return {'dataset': ds, 'file': meta['file'], 'approved': False, 'review_link': ws.link_code(url), '_url': url}

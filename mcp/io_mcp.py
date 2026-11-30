@@ -55,9 +55,9 @@ def io_open(path):
         return {'error': 'The file is larger than 50 MB.'}
     st = call('POST', '/io/datasets', raw=p.read_bytes(), headers={'X-IO-Filename': p.name,
                                                                   'Content-Type': 'application/octet-stream'})
-    if st.get('approved') or 'consent_url' not in st:
+    if st.get('approved') or '_url' not in st:
         return st
-    url = st['consent_url']
+    url, code = st['_url'], st.get('review_link')
     if st['dataset'] not in OPENED:
         OPENED.add(st['dataset'])
         open_browser(url)
@@ -71,10 +71,20 @@ def io_open(path):
             'message': 'Waiting for the person to review the file. A review page opened in their browser. Tell them '
                        'to open this link if it did not open, choose what to share, and then say "done". Then call '
                        'io_open again with the same path.',
-            'review_link': url}
+            'review_link': code}
+
+
+def private(obj):
+    """Keys starting with _ (real secret links) are for this computer only; the model gets their codes."""
+    if isinstance(obj, dict):
+        return {k: private(v) for k, v in obj.items() if not k.startswith('_')}
+    if isinstance(obj, list):
+        return [private(v) for v in obj]
+    return obj
 
 
 def text(obj):
+    obj = private(obj)
     return {'content': [{'type': 'text', 'text': json.dumps(obj, ensure_ascii=False, indent=1)}],
             'isError': bool(isinstance(obj, dict) and obj.get('error'))}
 
@@ -101,14 +111,17 @@ TOOLS = [
                     'open on any device and install. Publishing again with the same title makes a new version at '
                     'the same link. Write codes where real values go; IO puts the real values back only when the '
                     'person opens the link. To load data live instead of embedding it, list the datasets and fetch '
-                    '"./data/<dataset>.json" from the page: it returns {table: {columns, rows}} with real values. '
+                    '"./data/<dataset>.json" (exactly this relative path, nothing added) from the page: it returns '
+                    '{table: {columns, rows}} with real values. The result has a link code (LINK_001): give it to '
+                    'the person exactly as written. '
                     'The page may not load anything from other websites (no CDNs): inline all scripts and styles.',
      'inputSchema': {'type': 'object', 'properties': {
          'title': {'type': 'string'}, 'html': {'type': 'string'},
          'datasets': {'type': 'array', 'items': {'type': 'string'}}}, 'required': ['title', 'html']}},
     {'name': 'io_export',
      'description': 'Make a downloadable Excel file from a SELECT on a dataset, with the REAL values put back for '
-                    'the person. You only get the link and a row count, never the contents.',
+                    'the person. You get a link code (give it to the person exactly as written) and a row count, never '
+                    'the contents.',
      'inputSchema': {'type': 'object', 'properties': {'dataset': {'type': 'string'}, 'sql': {'type': 'string'},
                                                       'title': {'type': 'string'}},
                      'required': ['dataset', 'sql', 'title']}},
