@@ -147,6 +147,8 @@ class Workspace:
         if v is None or isinstance(v, bool):
             return v
         text = str(int(v)) if isinstance(v, float) and v.is_integer() else str(v)
+        if not privacy.matched_in_text(text):  # io's rule: short numbers and years are too common to be private
+            return v
         code = vault.forward.get(normalise(text))
         if code:
             return code
