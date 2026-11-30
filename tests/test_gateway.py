@@ -291,6 +291,41 @@ class GatewayTest(unittest.TestCase):
         s, _, _ = self.req('GET', f'/x/alice/{token}/..%2F..%2Fvault%2Fsession.json')
         self.assertEqual(s, 404)
 
+    def test_14_hidden_numbers_are_synthetic_for_the_model_real_for_the_person(self):
+        import openpyxl
+        wb = openpyxl.load_workbook(FIXTURE)
+        wb['Households']['A1'] = 'Income-private copy'  # a different file, so a new dataset and a new review
+        f = self.tmp / 'income_private.xlsx'
+        wb.save(f)
+        s, _, d = self.req('POST', '/io/datasets', key=self.key, raw=f.read_bytes(), headers={'X-IO-Filename': 'ip.xlsx'})
+        st = json.loads(d)
+        url = st['_url'].split(str(self.port), 1)[1]
+        s, _, page = self.req('GET', url)
+        boxes = re.findall(r"name='hide' value='([^']+)' checked", page.decode()) + ['Monthly income (Rs)']
+        form = '&'.join(['action=approve'] + ['hide=' + urllib.request.quote(b) for b in boxes])
+        self.req('POST', url, raw=form.encode(), headers={'Content-Type': 'application/x-www-form-urlencoded'})
+        ds = st['dataset']
+        s, _, d = self.req('GET', f'/io/datasets/{ds}', key=self.key)
+        cols = {c['name']: c for c in json.loads(d)['sheets'][0]['columns']}
+        self.assertTrue(cols['Monthly income (Rs)']['synthetic'])
+        sql = 'SELECT "Village", avg(TRY_CAST("Monthly income (Rs)" AS DOUBLE)) AS a FROM households GROUP BY 1 ORDER BY 1'
+        s, _, d = self.req('POST', f'/io/datasets/{ds}/query', {'sql': 'SELECT "Monthly income (Rs)" FROM households'}, self.key)
+        model_incomes = {str(r[0]) for r in json.loads(d)['rows']}
+        real = {str(v) for v in PRIVATE['incomes']}
+        self.assertEqual(model_incomes & real, set())  # not one real income reaches the model
+        # The same SQL, run for the person (export), gives the real averages.
+        s, _, d = self.req('POST', '/io/exports', {'dataset': ds, 'title': 'avg', 'sql': sql}, self.key)
+        s, _, data = self.req('GET', json.loads(d)['_url'].split(str(self.port), 1)[1])
+        (self.tmp / 'avg.xlsx').write_bytes(data)
+        from openpyxl import load_workbook
+        rows = list(load_workbook(self.tmp / 'avg.xlsx').active.iter_rows(values_only=True))[1:]
+        ws = load_workbook(FIXTURE)['Households']
+        truth = {}
+        for r, inc in zip(ws.iter_rows(min_row=4, values_only=True), PRIVATE['incomes']):
+            if not isinstance(r[6], str):  # TRY_CAST skips "Rs 4,210" text cells, as SQL would
+                truth.setdefault(r[3], []).append(inc)
+        self.assertEqual({v: round(a) for v, a in rows}, {v: round(sum(x) / len(x)) for v, x in truth.items()})
+
     def test_12_budget(self):
         key = (self.tmp / 'broke.key').read_text()
         s, _, d = self.req('POST', '/v1/messages', {'model': 'anthropic/claude-sonnet-5.5', 'max_tokens': 5,

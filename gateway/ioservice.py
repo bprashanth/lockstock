@@ -155,22 +155,69 @@ class Workspace:
             return masked
         return v
 
+    def model_frames(self, ds):
+        """What the model works on: hidden text columns as codes; hidden numeric columns as synthetic numbers
+        (same shape, made up, never equal to a real value), so its code runs but can't learn the real numbers."""
+        import hashlib as _h
+        import random
+        import pandas as pd
+        path = self.root / self.file_key(ds)
+        hidden = set(self.meta(ds)['consent']['hidden'])
+        out, synthetic = {}, set()
+        for sheet, real in self.sheets(ds).items():
+            frame = privacy.masked_frame(self.root, self.file_key(ds), path, sheet).copy()
+            for c in real.columns:
+                if str(c) not in hidden:
+                    continue
+                vals = real[c].replace('', None)
+                plain = pd.to_numeric(vals, errors='coerce')
+                # "Rs 4,210" is a number in text: parse it, and write the synthetic value back in the same shape.
+                num = pd.to_numeric(vals.astype(str).str.replace(r'[^0-9.\-]', '', regex=True).replace('', None),
+                                    errors='coerce').where(vals.notna())
+                if not vals.notna().sum() or num.notna().sum() < .9 * vals.notna().sum():
+                    continue
+                rng = random.Random(_h.sha256(f'{ds}|{sheet}|{c}'.encode()).hexdigest())
+                lo, hi = float(num.min()), float(num.max())
+                span = (hi - lo) or abs(hi) or 1.0
+                lo, hi = lo - .2 * span, hi + .2 * span
+                ints = bool((num.dropna() % 1 == 0).all())
+                taken = {str(int(v)) if ints else str(v) for v in num.dropna()}
+                fake = []
+                for v, p0, raw in zip(num, plain, vals):
+                    if pd.isna(v):
+                        fake.append(None if pd.isna(raw) else raw)
+                        continue
+                    x = int(rng.uniform(lo, hi)) if ints else round(rng.uniform(lo, hi), 2)
+                    while (str(int(x)) if ints else str(x)) in taken:
+                        x += 1
+                    if pd.isna(p0):  # was text: keep its prefix and thousands separators
+                        prefix = re.match(r'^\D*', str(raw)).group()
+                        x = prefix + (f'{x:,}' if ',' in str(raw) else str(x))
+                    fake.append(x)
+                frame[c] = fake
+                synthetic.add(str(c))
+            out[sheet] = frame
+        return out, synthetic
+
     def describe(self, ds, sample=5):
         """What the model may see: sheets, columns, which are coded, row counts and a few masked rows."""
         meta = self.meta(ds)
         vault = self.vault()
         hidden = set(meta['consent']['hidden'])
         sheets = []
-        path = self.root / self.file_key(ds)
-        for sheet in self.sheets(ds):
-            frame = privacy.masked_frame(self.root, self.file_key(ds), path, sheet)
+        frames, synthetic = self.model_frames(ds)
+        for sheet, frame in frames.items():
             cols = [str(c) for c in frame.columns]
             rows = [[self.mask_value(jsonable(v), vault) for v in row] for row in frame.head(sample).itertuples(index=False)]
             sheets.append({'sheet': sheet, 'table': table_name(sheet), 'rows': len(frame),
-                           'columns': [{'name': c, 'coded': c in hidden, **profile(frame[c], vault, self)} for c in cols],
+                           'columns': [{'name': c, 'coded': c in hidden and c not in synthetic, 'synthetic': c in synthetic,
+                                        **profile(frame[c], vault, self)} for c in cols],
                            'sample_rows': rows})
         return {'dataset': ds, 'file': meta['file'], 'sheets': sheets,
-                'note': 'Coded columns hold codes (NAME_001...): use them as-is in SQL and in pages. Each column lists '
+                'note': 'Coded columns hold codes (NAME_001...): use them as-is in SQL and in pages. Synthetic columns '
+                        'hold made-up numbers of the right shape: build and test with them, but never report them as '
+                        'facts; to show real results, use io_export or an io_publish page, which run on the real '
+                        'numbers. Each column lists '
                         'how many cells are numbers, text and empty; where numbers and text mix (text_examples), '
                         'clean the text before calculating or those cells will drop out.'}
 
@@ -187,8 +234,7 @@ class Workspace:
         import pandas as pd
         full = privacy._session_map(self.root)
         if mask:
-            path = self.root / self.file_key(ds)
-            frames = {sheet: privacy.masked_frame(self.root, self.file_key(ds), path, sheet) for sheet in self.sheets(ds)}
+            frames, _ = self.model_frames(ds)
         else:
             frames = self.sheets(ds)
             sql = TOKEN_RE.sub(lambda m: full.display.get(m.group(), m.group()).replace("'", "''"), sql)
