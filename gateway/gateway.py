@@ -66,7 +66,7 @@ ALLOWED_MODELS = {m['id'] for m in MODELS}
 CODES_NOTE = ('IO privacy: private values in this conversation (names, phone numbers, IDs, places) were replaced '
               'with codes such as NAME_001, PHONE_001 or PLACE_001 before reaching you. The person sees the real '
               'value wherever you write a code. Treat each code as the real value: write it exactly as given, '
-              'address people by their code, and never call codes placeholders, templates or missing data, or ask '
+              'address people by their code, always write every code in full (never shorten NAME_012 to 012), and never call codes placeholders, templates or missing data, or ask '
               'the person to type the real values.')
 
 
