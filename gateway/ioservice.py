@@ -269,6 +269,7 @@ class Workspace:
     # ---------- exports ----------
     def export(self, ds, sql, title):
         from openpyxl import Workbook
+        title = self.restore(title)  # the model writes codes; the person's file gets real words
         result = self.query(ds, sql, mask=False)
         wb = Workbook()
         ws = wb.active
@@ -363,7 +364,25 @@ def handle_public(gw, h, path):
                 for sheet in ws.sheets(ds):
                     out[table_name(sheet)] = ws.query(ds, f'SELECT * FROM "{table_name(sheet)}"', mask=False)
                 return send_json(h, 200, out)
+            if len(parts) == 4 and parts[3] == 'manifest.webmanifest':  # installable as an app (PWA)
+                return send_json(h, 200, {'name': meta['title'], 'short_name': meta['title'][:12],
+                                          'start_url': f'./?t={t}', 'scope': './', 'display': 'standalone',
+                                          'background_color': '#ffffff', 'theme_color': '#1d6b4f',
+                                          'icons': [{'src': 'icon.svg', 'sizes': 'any', 'type': 'image/svg+xml'}]},
+                                 ctype='application/manifest+json')
+            if len(parts) == 4 and parts[3] == 'icon.svg':
+                letter = html.escape((meta['title'][:1] or 'M').upper())
+                svg = (f"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 96 96'><rect width='96' height='96' rx='20' "
+                       f"fill='#1d6b4f'/><text x='48' y='64' font-size='52' text-anchor='middle' fill='#fff' "
+                       f"font-family='sans-serif'>{letter}</text></svg>")
+                return send_bytes(h, 200, svg.encode(), 'image/svg+xml')
+            if len(parts) == 4 and parts[3] == 'sw.js':  # network only: real data is never cached on the device
+                return send_bytes(h, 200, b"self.addEventListener('fetch', e => e.respondWith(fetch(e.request)));",
+                                  'text/javascript')
             page = ws.restore(page)
+            head = ('<link rel="manifest" href="manifest.webmanifest"><meta name="theme-color" content="#1d6b4f">'
+                    '<script>if("serviceWorker" in navigator)navigator.serviceWorker.register("sw.js")</script>')
+            page = page.replace('</head>', head + '</head>', 1) if '</head>' in page else head + page
             # The link's secret, kept for this mini's own data calls only (path-scoped, not readable by scripts).
             return send_html(h, 200, page, csp=True,
                              cookie=f'io_mini={t}; Path=/m/{parts[1]}/{parts[2]}/; HttpOnly; SameSite=Strict')
@@ -390,7 +409,7 @@ def handle_public(gw, h, path):
 # A published mini may talk only to IO itself: no outside scripts, images, fonts or requests, so restored values
 # can't be sent anywhere else from the page.
 CSP = ("default-src 'none'; script-src 'unsafe-inline' 'self'; style-src 'unsafe-inline' 'self'; img-src 'self' data:; "
-       "connect-src 'self'; font-src 'self' data:; form-action 'none'; base-uri 'none'; frame-ancestors 'none'")
+       "connect-src 'self'; font-src 'self' data:; manifest-src 'self'; worker-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'")
 
 
 def send_html(h, status, page, csp=False, cookie=None):
@@ -409,10 +428,20 @@ def send_html(h, status, page, csp=False, cookie=None):
     return True
 
 
-def send_json(h, status, obj):
+def send_bytes(h, status, data, ctype):
+    h.send_response(status)
+    h.send_header('Content-Type', ctype)
+    h.send_header('Content-Length', str(len(data)))
+    h.send_header('Cache-Control', 'no-store')
+    h.end_headers()
+    h.wfile.write(data)
+    return True
+
+
+def send_json(h, status, obj, ctype='application/json'):
     data = json.dumps(obj, ensure_ascii=False).encode()
     h.send_response(status)
-    h.send_header('Content-Type', 'application/json')
+    h.send_header('Content-Type', ctype)
     h.send_header('Content-Length', str(len(data)))
     h.send_header('Cache-Control', 'no-store')
     h.end_headers()
