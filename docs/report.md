@@ -317,6 +317,17 @@ A sheet laid out like one the person already reviewed (the same column names, io
 earlier choices instead of our suggestions (test 20). The same file again was already the same dataset: its id is a
 hash of its bytes, so it keeps its approval and its codes. Shots 106–112.
 
+## The owner's laptop run (12-01 evening)
+
+A dashboard request on a 5,000-row camera-trap file took 6–8 minutes, and the result was confusing. The causes:
+- each query re-coded the whole workbook (3 s each, 34 of them); it's now kept, at 0.12 s;
+- a hidden one-letter value ("a") coded every "a" in Claude's own code, so its edits failed; fixed in io;
+- DeepSeek wrote the page three times;
+- the page was published to IO and also shown as a local file, which can't load its data. The gateway now withholds
+  the file-writing tools.
+
+The drop page now shows progress. Details: chronology 2026-12-01T1800.
+
 ## Not verified (needs a person or another machine)
 
 - Mac and Windows following events.md word for word, and Install as app there with gateway mode. The owner did

@@ -42,7 +42,10 @@ TOOLS = [
                     '"./data/<dataset>.json" (exactly this relative path, nothing added) from the page: it returns '
                     'one entry per sheet, keyed by the table name io_read gave (e.g. {"attendance": {"columns": [...], "rows": [[...]]}}, so data.attendance.rows), with real values. The result has a link code (LINK_001): give it to '
                     'the person exactly as written. The page may not load anything from other websites (no CDNs): '
-                    'inline all scripts and styles.',
+                    'inline all scripts and styles. Pass the page straight to this tool: do not write it to a file '
+                    'first (that writes the whole page twice and the person waits for both), and to fix a page, '
+                    'publish it again with the same title. Give the person only the link, never a file: the page loads '
+                    'its data from the link, so opened from a file it shows nothing.',
      'inputSchema': {'type': 'object', 'properties': {
          'title': {'type': 'string'}, 'html': {'type': 'string'},
          'datasets': {'type': 'array', 'items': {'type': 'string'}}}, 'required': ['title', 'html']}},

@@ -41,8 +41,14 @@ BASE_PATH = urlsplit(PUBLIC_URL).path.rstrip('/')
 # each person's file so Desktop sends it on every model and MCP call. Outsiders without it stop at Cloudflare.
 CF_ACCESS = Path(os.environ.get('LOCKSTOCK_CF_ACCESS', '~/.config/idlisseus/lockstock.json')).expanduser()
 
-# Tools the model is never offered in protected mode: they send pictures of the screen, and pictures can't be masked.
-WITHHELD_TOOLS = {'mcp__cowork__screenshot_artifact', 'mcp__cowork__screenshot_file_preview'}
+# Tools the model is never offered in protected mode:
+# - screenshots: they send pictures of the screen, and pictures can't be masked;
+# - writing files and showing them (Write, Edit, artifacts, present_files): what the model writes holds codes, not
+#   real values, and Desktop shows it as the result. On 2026-12-01 a dashboard was published to IO and also saved
+#   and shown as a local file; the person opened the file, which can't load its data. Results go out as IO links.
+WITHHELD_TOOLS = {'mcp__cowork__screenshot_artifact', 'mcp__cowork__screenshot_file_preview',
+                  'Write', 'Edit', 'NotebookEdit', 'mcp__cowork__present_files',
+                  'mcp__cowork__create_artifact', 'mcp__cowork__update_artifact'}
 IMAGE_NOTE = '[An image was withheld by IO privacy: pictures can hold private values that codes cannot cover.]'
 
 
@@ -116,7 +122,9 @@ CODES_NOTE = ('IO privacy: private values in this conversation (names, phone num
               'with codes such as NAME_001, PHONE_001 or PLACE_001 before reaching you. The person sees the real '
               'value wherever you write a code. Treat each code as the real value: write it exactly as given, '
               'address people by their code, always write every code in full (never shorten NAME_012 to 012), and never call codes placeholders, templates or missing data, or ask '
-              'the person to type the real values.')
+              'the person to type the real values. You cannot write files on the person\'s computer: give them '
+              'results in your answer, a dashboard or page as an io_publish link, and a spreadsheet as an io_export '
+              'link.')
 
 
 def add_note(body):

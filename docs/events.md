@@ -87,6 +87,11 @@ On the day: watch `~/lockstock-data/<person>/gateway.jsonl` (calls) and `usage.j
   like a credential" and suggests a helper script. It is only a warning: on the owner's laptop the import went
   through and everything worked. Tell people to expect it. A helper script would not make the file safer (the IO
   key and the MCP link are secrets too) and would need a script installed on each laptop.
+- **Dashboards are links, never files.** Desktop can show a file the model wrote as a result card, and a dashboard
+  saved that way can't load its data. The gateway now withholds the file-writing tools, so the only result is the
+  IO link (owner's laptop run, 12-01).
+- **A big file takes a while to check.** The drop page shows upload progress, then a ticking "Checking every
+  column…" step. A 5,000-row, five-sheet file took about 18 s on the server, before upload time.
 - **Links don't expire.** Drop, dashboard and export links work until rotated. That's fine for test data, not
   for real data.
 - **A sheet's layout can leak into codes.** A second table stacked under the first, shifted a column, put class

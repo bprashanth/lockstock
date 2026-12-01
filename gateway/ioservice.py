@@ -72,6 +72,29 @@ class Workspace:
     def __init__(self, root):
         self.root = Path(root)
         self.lock = threading.RLock()
+        self._cache = {}  # what the model sees, rebuilt only when a choice or the vault changes
+
+    def _state(self, ds=None):
+        """Changes whenever a choice, the vault or this dataset's approval changes."""
+        def mt(p):
+            try:
+                return p.stat().st_mtime_ns
+            except OSError:
+                return 0
+        return (mt(self.root / 'privacy.json'), mt(self.root / 'vault' / 'session.json'),
+                ds and mt(self.root / 'datasets' / ds / 'meta.json'))
+
+    def _cached(self, name, ds, build):
+        """Each io_execute re-read the workbook and re-coded it: 2.4 s of a 3.1 s query on a 5,000-row file
+        (2026-12-01), and DeepSeek ran 34 of them in a row. Keep the last result per dataset until something changes.
+        Building can mint codes (and so touch the vault), so it is stored under the state after building."""
+        with self.lock:
+            hit = self._cache.get((name, ds))
+            if hit and hit[0] == self._state(ds):
+                return hit[1]
+            value = build()
+            self._cache[(name, ds)] = (self._state(ds), value)
+            return value
 
     # ---------- datasets ----------
     def dataset_dir(self, ds):
@@ -279,10 +302,10 @@ class Workspace:
     def describe(self, ds, sample=5):
         """What the model may see: sheets, columns, which are coded, row counts and a few masked rows."""
         meta = self.meta(ds)
-        vault = self.vault()
+        vault = self._cached('vault', None, self.vault)
         hidden = set(meta['consent']['hidden'])
         sheets = []
-        frames, synthetic = self.model_frames(ds)
+        frames, synthetic = self._cached('frames', ds, lambda: self.model_frames(ds))
         for sheet, frame in frames.items():
             cols = [str(c) for c in frame.columns]
             rows = [[self.mask_value(jsonable(v), vault) for v in row] for row in frame.head(sample).itertuples(index=False)]
@@ -311,7 +334,7 @@ class Workspace:
         import pandas as pd
         full = privacy._session_map(self.root)
         if mask:
-            frames, _ = self.model_frames(ds)
+            frames, _ = self._cached('frames', ds, lambda: self.model_frames(ds))
         else:
             frames = self.sheets(ds)
             sql = TOKEN_RE.sub(lambda m: full.display.get(m.group(), m.group()).replace("'", "''"), sql)
@@ -343,7 +366,7 @@ class Workspace:
         more = len(rows) > limit
         rows = [[jsonable(v) for v in r] for r in rows[:limit]]
         if mask:  # belt and braces: anything still matching a known value is coded (the gateway checks again)
-            vault = self.vault()
+            vault = self._cached('vault', None, self.vault)
             rows = [[self.mask_value(v, vault) for v in r] for r in rows]
         return {'columns': cols, 'rows': rows, 'truncated': more}
 
@@ -498,7 +521,11 @@ $('#preview').onclick = async () => {
   b.disabled = false; b.textContent = 'Preview'; render();
 };
 $('#back').onclick = () => { preview = null; render(); };
-$('#form').onsubmit = () => {
+$('#form').onsubmit = e => {
+  const go = e.submitter && e.submitter.value === 'approve';
+  document.querySelectorAll('#bar button').forEach(b => b.disabled = true);
+  if (go) { const k = document.createElement('input'); k.type = 'hidden'; k.name = 'action'; k.value = 'approve'; $('#form').appendChild(k);
+            $('#note').textContent = 'Coding your file. This can take a little while for a big file; keep this tab open.'; }
   $('#hide').innerHTML = [...hidden].map(c => `<input type=hidden name=hide value="${esc(c)}">`).join('');
 };
 render();
@@ -531,18 +558,49 @@ def drop_page():
 may see.</p>
 <label id=zone><b>Drop your file here</b><br><span class=dim>or click to choose one</span>
 <input id=f type=file accept=".xlsx,.xls,.xlsm,.csv" style="display:none"></label>
+<div id=work style="display:none"><p id=step></p><div class=track><div id=fill></div></div><p id=sub class=dim></p></div>
 <p id=msg class=dim></p></div>
+<style>.track{height:6px;border-radius:3px;background:var(--panel);overflow:hidden;margin:6px 0 10px}
+#fill{height:100%;width:0;background:var(--hi);transition:width .2s}
+#fill.wait{width:30%;animation:slide 1.4s ease-in-out infinite}
+@keyframes slide{0%{margin-left:-30%}100%{margin-left:100%}} #step{margin:20px 0 0;color:var(--hi)}</style>
 <script>
-const zone=document.getElementById('zone'), msg=document.getElementById('msg');
-async function send(file){
-  if(!file) return;
+const $=id=>document.getElementById(id);
+const zone=$('zone'), msg=$('msg');
+let busy=false;
+window.addEventListener('beforeunload', e=>{ if(busy){ e.preventDefault(); e.returnValue=''; } });
+function show(step, sub){ $('zone').style.display='none'; $('work').style.display=''; $('step').textContent=step; $('sub').textContent=sub||''; }
+function fail(text){ busy=false; $('work').style.display='none'; $('zone').style.display=''; msg.textContent=text; }
+function send(file){
+  if(!file||busy) return;
   if(file.size>50*1024*1024){msg.textContent='That file is larger than 50 MB.';return}
-  msg.textContent='Uploading '+file.name+'...';
-  const r=await fetch(location.href,{method:'POST',headers:{'X-IO-Filename':encodeURIComponent(file.name)},body:file});
-  const j=await r.json().catch(()=>({}));
-  if(r.ok&&j.next){location.href=j.next}else{msg.textContent=j.error||'Upload failed. Try again.'}
+  busy=true; msg.textContent='';
+  show('Uploading '+file.name+'…', 'Keep this tab open.');
+  const x=new XMLHttpRequest();
+  x.open('POST', location.href);
+  x.setRequestHeader('X-IO-Filename', encodeURIComponent(file.name));
+  x.upload.onprogress=e=>{ if(e.lengthComputable){ const p=Math.round(100*e.loaded/e.total);
+    $('fill').style.width=p+'%'; $('step').textContent='Uploading '+file.name+': '+p+'%'; } };
+  x.onerror=()=>fail('Upload failed. Check your connection and try again.');
+  x.onload=()=>{ let j={}; try{ j=JSON.parse(x.responseText) }catch(e){}
+    if(x.status===200&&j.next){ check(j.next, file.name) } else { fail(j.error||'Upload failed. Try again.') } };
+  x.send(file);
 }
-document.getElementById('f').onchange=e=>send(e.target.files[0]);
+async function check(next, name){
+  $('fill').style.width=''; $('fill').className='wait';
+  const t0=Date.now();
+  const tick=()=>{ const s=Math.round((Date.now()-t0)/1000);
+    show('Checking every column for names, phone numbers and IDs… '+s+'s',
+         'Uploaded. A big file takes a minute or two. Keep this tab open; next you choose what to hide.'); };
+  tick(); const timer=setInterval(tick, 1000);
+  try{
+    const r=await fetch(next);  // IO checks the columns now and remembers the result, so the next page opens at once
+    clearInterval(timer);
+    if(!r.ok) throw new Error();
+    busy=false; location.href=next;
+  }catch(e){ clearInterval(timer); fail('Checking the file failed. Drop it again; it is already uploaded, so it will be quicker.'); }
+}
+$('f').onchange=e=>send(e.target.files[0]);
 zone.ondragover=e=>{e.preventDefault();zone.classList.add('over')};
 zone.ondragleave=()=>zone.classList.remove('over');
 zone.ondrop=e=>{e.preventDefault();zone.classList.remove('over');send(e.dataTransfer.files[0])};

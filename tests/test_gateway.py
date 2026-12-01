@@ -191,12 +191,14 @@ class GatewayTest(unittest.TestCase):
 
     def test_05_images_withheld_and_screenshot_tools_removed(self):
         img = {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png', 'data': 'iVBORw0KGgo='}}
-        tools = [{'name': 'mcp__cowork__screenshot_artifact', 'input_schema': {'type': 'object'}},
-                 {'name': 'Read', 'input_schema': {'type': 'object'}}]
+        # Also the tools that write files and show them: what they hold is codes, and Desktop shows it as the result.
+        tools = [{'name': n, 'input_schema': {'type': 'object'}} for n in
+                 ['mcp__cowork__screenshot_artifact', 'Read', 'Write', 'Edit', 'mcp__cowork__present_files',
+                  'mcp__cowork__create_artifact', 'mcp__io__io_publish']]
         s, text, sent = self.ask([{'role': 'user', 'content': [img, {'type': 'text', 'text': 'what is this'}]}],
                                  extra={'tools': tools})
         self.assertNotIn('iVBORw0KGgo', json.dumps(sent))
-        self.assertEqual([t['name'] for t in sent['tools']], ['Read'])
+        self.assertEqual([t['name'] for t in sent['tools']], ['Read', 'mcp__io__io_publish'])
 
     def test_06_direct_read_of_attachment_withheld(self):
         msgs = [{'role': 'user', 'content': 'look at the file'},
@@ -484,6 +486,34 @@ class GatewayTest(unittest.TestCase):
         self.assertIn('you hid it last time', page.decode())
         other = 'Name,Phone\nZia Khan,9877788899\nUma Devi,9888899900\nRaj Sen,9899900011\n'
         self.assertIn('Phone', self.suggested(self.req('GET', drop(other))[2]))  # a different layout: our suggestions
+
+    def test_21_queries_reuse_the_coded_copy_until_a_choice_changes(self):
+        """Each io_execute used to re-read and re-code the workbook (3 s each on 5,000 rows). The coded copy is now
+        kept, and must never outlive a change of what is hidden."""
+        cfg_file = self.tmp / 'gita.json'
+        subprocess.run([PY, '-I', str(ROOT / 'gateway' / 'gateway.py'), 'event-config', 'gita', '--out', str(cfg_file)],
+                       env=self.env, check=True, capture_output=True)
+        mcp_path = json.loads(cfg_file.read_text())['managedMcpServers'][0]['url'].split(str(self.port), 1)[1]
+        tool = lambda n, a=None: json.loads(json.loads(self.req('POST', mcp_path, {'jsonrpc': '2.0', 'id': 1,
+            'method': 'tools/call', 'params': {'name': n, 'arguments': a or {}}})[2])['result']['content'][0]['text'])
+        tool('io_add_file')
+        t = json.loads((self.tmp / 'data' / 'gita' / 'workspace' / 'drop.json').read_text())['token']
+        csv = 'Name,Town,Score\nAsha Rao,Bhorgaon,4\nRavi Kumar,Velhewadi,7\nMeena Iyer,Shirwalpur,5\n'
+        url = json.loads(self.req('POST', f'/drop/gita?t={t}', raw=csv.encode(), headers={'X-IO-Filename': 'g.csv'})[2])['next']
+        form = {'Content-Type': 'application/x-www-form-urlencoded'}
+        self.req('POST', url, raw=b'action=approve&hide=Name', headers=form)
+        ds = tool('io_files')['datasets'][0]['dataset']
+        table = tool('io_read', {'dataset': ds})['sheets'][0]['table']
+        ask = lambda: json.dumps(tool('io_execute', {'dataset': ds, 'sql': f'SELECT Name, Town FROM "{table}" ORDER BY Score'}))
+        first, again = ask(), ask()
+        self.assertEqual(first, again)
+        self.assertNotIn('Asha', first)
+        self.assertIn('Bhorgaon', first)
+        self.req('POST', url, raw=b'action=approve&hide=Town', headers=form)  # the person changes their mind
+        after = ask()
+        self.assertIn('Asha', after)
+        self.assertNotIn('Bhorgaon', after)
+
 
 
 
