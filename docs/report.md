@@ -328,6 +328,15 @@ A dashboard request on a 5,000-row camera-trap file took 6–8 minutes, and the 
 
 The drop page now shows progress. Details: chronology 2026-12-01T1800.
 
+## Benchmark runs in Desktop (12-01 night)
+
+Three io benchmark cases (four turns each), the students file and the owner's camera-trap file ran in stock Desktop
+through the public address. Every answer matched the benchmark's answers or the file, and no private value
+reached the model. Four gateway slowdowns were found and fixed: an unchanged vault rewritten on every request,
+the leak check recompiling patterns, repeated fuzzy-matching work, and a query per column. A 555 s turn is now
+normal again, and the camera-trap dashboard went from 6–8 minutes to under 3. Cells are cited by their real Excel
+address. Details: chronology 2026-12-01T1900; open questions in `todos/`.
+
 ## Not verified (needs a person or another machine)
 
 - Mac and Windows following events.md word for word, and Install as app there with gateway mode. The owner did

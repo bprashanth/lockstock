@@ -18,8 +18,11 @@ with sync_playwright() as p:
     page = b.new_page(viewport={'width': 1200, 'height': 900})
     page.goto(f'{base}/drop/{user}?t={t}')
     page.screenshot(path=str(shots / 'drop-1-page.png'))
-    with page.expect_navigation():
-        page.set_input_files('#f', f)
+    page.set_input_files('#f', f)
+    page.wait_for_timeout(2500)
+    page.screenshot(path=str(shots / 'drop-1b-progress.png'))  # upload / privacy-check progress
+    page.wait_for_url('**/consent/**', timeout=600000)
+    page.wait_for_selector('#grid table')
     page.screenshot(path=str(shots / 'drop-2-review.png'), full_page=True)
     page.click('button[value=approve]')
     page.wait_for_load_state()

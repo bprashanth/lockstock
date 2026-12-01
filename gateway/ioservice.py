@@ -50,6 +50,15 @@ def profile(series, vault, ws):
     out = {'numbers': int(num.notna().sum()), 'text': int(num.isna().sum()), 'empty': int(len(series) - len(vals))}
     if out['numbers'] and out['text']:
         out['text_examples'] = [ws.mask_value(v, vault) for v in list(dict.fromkeys(vals[num.isna()]))[:3]]
+    # What a dashboard needs to know about a column, so the model doesn't spend a query per column finding out:
+    # DeepSeek ran 46 queries, most of them "SELECT x, count(*) GROUP BY x", before drawing one page (2026-12-01).
+    counts = vals.value_counts()
+    out['distinct'] = int(len(counts))
+    if 0 < len(counts) <= 12:
+        out['values'] = [[ws.mask_value(jsonable(v), vault), int(n)] for v, n in counts.items()]
+    if out['numbers'] and not out['text']:
+        plain = lambda x: int(x) if float(x).is_integer() else float(x)
+        out['min'], out['max'] = ws.mask_value(plain(num.min()), vault), ws.mask_value(plain(num.max()), vault)
     return out
 
 
@@ -158,6 +167,21 @@ class Workspace:
     def sheets(self, ds):
         frames, _ = privacy.fk.raw_sheets(str(self.root / self.file_key(ds)))
         return frames
+
+    def positions(self, ds):
+        """Per sheet: the spreadsheet row of each data row, and the column letter of each column, as people see them
+        in Excel. io's reader drops blank rows and title rows, so a table's row 8 was the sheet's row 15, and Claude
+        cited E8 for a cell that is E15 (benchmark dev-xlsx-headers-001, 2026-12-01)."""
+        from openpyxl.utils import get_column_letter
+
+        def build():
+            out = {}
+            for sheet, frame in self.sheets(ds).items():
+                rows = frame.attrs.get('sheet_rows') or list(range(2, len(frame) + 2))
+                cols = frame.attrs.get('sheet_cols') or list(range(len(frame.columns)))
+                out[sheet] = (rows, {str(c): get_column_letter(j + 1) for c, j in zip(frame.columns, cols)})
+            return out
+        return self._cached('positions', ds, build)
 
     @staticmethod
     def layout_key(columns):
@@ -306,12 +330,14 @@ class Workspace:
         hidden = set(meta['consent']['hidden'])
         sheets = []
         frames, synthetic = self._cached('frames', ds, lambda: self.model_frames(ds))
+        positions = self.positions(ds)
         for sheet, frame in frames.items():
             cols = [str(c) for c in frame.columns]
+            letters = positions[sheet][1]
             rows = [[self.mask_value(jsonable(v), vault) for v in row] for row in frame.head(sample).itertuples(index=False)]
             sheets.append({'sheet': sheet, 'table': table_name(sheet), 'rows': len(frame),
-                           'columns': [{'name': c, 'coded': c in hidden and c not in synthetic, 'synthetic': c in synthetic,
-                                        **profile(frame[c], vault, self)} for c in cols],
+                           'columns': [{'name': c, 'excel_column': letters.get(c), 'coded': c in hidden and c not in synthetic,
+                                        'synthetic': c in synthetic, **profile(frame[c], vault, self)} for c in cols],
                            'sample_rows': rows})
         return {'dataset': ds, 'file': meta['file'], 'sheets': sheets,
                 'note': 'Coded columns hold codes (NAME_001...): use them as-is in SQL and in pages. Synthetic columns '
@@ -319,7 +345,11 @@ class Workspace:
                         'facts; to show real results, use io_export or an io_publish page, which run on the real '
                         'numbers. Each column lists '
                         'how many cells are numbers, text and empty; where numbers and text mix (text_examples), '
-                        'clean the text before calculating or those cells will drop out.'}
+                        'clean the text before calculating or those cells will drop out. Columns with few distinct values list '
+                        'them with counts (values), and number columns give min and max: use these instead of a query '
+                        'per column. Every table also has a _row column: the '
+                        'row number in the spreadsheet. To cite a cell, put the column\'s excel_column before it (E and '
+                        '_row 15 is E15). Blank and title rows are not in the tables, so never count rows yourself.'}
 
     # ---------- private queries ----------
     def query(self, ds, sql, mask=True, limit=MAX_ROWS):
@@ -343,8 +373,12 @@ class Workspace:
             raise ValueError('Only read-only SELECT queries are allowed')
         con = duckdb.connect(':memory:')
         try:
+            positions = self.positions(ds)
             for sheet, frame in frames.items():
                 frame = frame.copy()
+                rows = positions[sheet][0]
+                if '_row' not in frame.columns and len(rows) == len(frame):
+                    frame['_row'] = rows
                 for c in frame.columns:  # clean numeric columns become numbers; "Rs 8,500" stays text
                     conv = frame[c].replace('', None)
                     num = pd.to_numeric(conv, errors='coerce')

@@ -20,7 +20,7 @@ You need your own `io-<your name>.json` from the organisers. It holds your key, 
    the columns we suggest hiding in orange: click a column to hide or show it, **Preview** to see what the AI
    model gets, then **Share with codes**, and say **done** in Claude.
 
-Organiser steps and what is and isn't tested yet: [docs/events.md](docs/events.md).
+Organiser steps and what is and isn't tested yet: [docs/events.md](docs/events.md). Open questions: [todos/](todos/).
 
 ## Running IO (organisers and developers)
 

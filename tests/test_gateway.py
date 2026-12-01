@@ -514,8 +514,36 @@ class GatewayTest(unittest.TestCase):
         self.assertIn('Asha', after)
         self.assertNotIn('Bhorgaon', after)
 
-
-
+    def test_22_cells_are_cited_by_their_real_spreadsheet_address(self):
+        """A title row and blank rows above a table: io's reader drops them, so the table's row 1 is the sheet's row 5.
+        Claude cited E8 for a cell that was E15 (benchmark dev-xlsx-headers-001). Tables carry _row, and io_read
+        gives each column's letter."""
+        from openpyxl import Workbook
+        wb = Workbook(); ws_ = wb.active; ws_.title = 'Report'
+        ws_['B1'] = 'Table 1. Visits by block'
+        for j, h in enumerate(['Block', 'Visits', 'Done'], start=2):
+            ws_.cell(row=4, column=j, value=h)
+        for i, (b, v, d) in enumerate([('Tekari', 10, 8), ('Atri', 12, 11)], start=5):
+            ws_.cell(row=i, column=2, value=b); ws_.cell(row=i, column=3, value=v); ws_.cell(row=i, column=4, value=d)
+        f = self.tmp / 'cells.xlsx'; wb.save(f)
+        cfg_file = self.tmp / 'hari.json'
+        subprocess.run([PY, '-I', str(ROOT / 'gateway' / 'gateway.py'), 'event-config', 'hari', '--out', str(cfg_file)],
+                       env=self.env, check=True, capture_output=True)
+        mcp_path = json.loads(cfg_file.read_text())['managedMcpServers'][0]['url'].split(str(self.port), 1)[1]
+        tool = lambda n, a=None: json.loads(json.loads(self.req('POST', mcp_path, {'jsonrpc': '2.0', 'id': 1,
+            'method': 'tools/call', 'params': {'name': n, 'arguments': a or {}}})[2])['result']['content'][0]['text'])
+        tool('io_add_file')
+        t = json.loads((self.tmp / 'data' / 'hari' / 'workspace' / 'drop.json').read_text())['token']
+        url = json.loads(self.req('POST', f'/drop/hari?t={t}', raw=f.read_bytes(), headers={'X-IO-Filename': 'cells.xlsx'})[2])['next']
+        self.req('POST', url, raw=b'action=approve', headers={'Content-Type': 'application/x-www-form-urlencoded'})
+        ds = tool('io_files')['datasets'][0]['dataset']
+        sheet = tool('io_read', {'dataset': ds})['sheets'][0]
+        self.assertEqual({c['name']: c['excel_column'] for c in sheet['columns']}, {'Block': 'B', 'Visits': 'C', 'Done': 'D'})
+        cols = {c['name']: c for c in sheet['columns']}  # what a page needs, without a query per column
+        self.assertEqual(sorted(cols['Block']['values']), [['Atri', 1], ['Tekari', 1]])
+        self.assertEqual((cols['Visits']['min'], cols['Visits']['max'], cols['Visits']['distinct']), (10, 12, 2))
+        rows = tool('io_execute', {'dataset': ds, 'sql': f'SELECT _row, Done FROM "{sheet["table"]}" ORDER BY _row'})['rows']
+        self.assertEqual(rows, [[5, 8], [6, 11]])  # Atri's Done is D6, as in Excel
 
 
 class SharedHostname(unittest.TestCase):
