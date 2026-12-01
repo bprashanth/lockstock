@@ -189,16 +189,42 @@ class GatewayTest(unittest.TestCase):
                                   {'role': 'user', 'content': 'And what number?'}], stream=False)
         self.assertEqual(self.leaked(sent, ['Meera Kulkarni', '9876501234']), [])
 
-    def test_05_images_withheld_and_screenshot_tools_removed(self):
+    def test_05_picture_waits_for_a_yes_and_screenshot_tools_removed(self):
+        """IO can't code pictures or PDFs. The first time one appears, IO answers in the chat with a warning instead
+        of calling the model; "yes, I'm fine with this" sends it as it is, anything else keeps it out for good."""
         img = {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png', 'data': 'iVBORw0KGgo='}}
         # Also the tools that write files and show them: what they hold is codes, and Desktop shows it as the result.
         tools = [{'name': n, 'input_schema': {'type': 'object'}} for n in
                  ['mcp__cowork__screenshot_artifact', 'Read', 'Write', 'Edit', 'mcp__cowork__present_files',
                   'mcp__cowork__create_artifact', 'mcp__io__io_publish']]
-        s, text, sent = self.ask([{'role': 'user', 'content': [img, {'type': 'text', 'text': 'what is this'}]}],
-                                 extra={'tools': tools})
-        self.assertNotIn('iVBORw0KGgo', json.dumps(sent))
+        first = [{'role': 'user', 'content': [img, {'type': 'text', 'text': 'what is this'}]}]
+        for stream in (True, False):
+            s, warning, sent = self.ask(first, stream=stream, extra={'tools': tools})
+            self.assertEqual((s, sent), (200, None))  # the model was not called
+            self.assertIn("IO can't redact PDFs or pictures", warning)
+        yes = first + [{'role': 'assistant', 'content': [{'type': 'text', 'text': warning}]},
+                       {'role': 'user', 'content': [{'type': 'text', 'text': "Yes, I'm fine with this"}]}]
+        s, text, sent = self.ask(yes, extra={'tools': tools})
+        self.assertIn('iVBORw0KGgo', json.dumps(sent))  # sent as it is, once the person said so
         self.assertEqual([t['name'] for t in sent['tools']], ['Read', 'mcp__io__io_publish'])
+        s, text, sent = self.ask(yes + [{'role': 'assistant', 'content': 'It is a chart.'},
+                                        {'role': 'user', 'content': 'thanks'}])
+        self.assertIn('iVBORw0KGgo', json.dumps(sent))  # remembered: not asked again
+        other = {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png', 'data': 'R0lGODlhAQAB'}}
+        # Desktop puts a "system" message after the person's: the picture is still in the newest turn
+        s, w2, sent = self.ask([{'role': 'user', 'content': [other, {'type': 'text', 'text': 'and this?'}]},
+                                {'role': 'system', 'content': 'You are Claude.'}])
+        self.assertEqual((sent, "IO can't redact" in w2), (None, True))
+        no = [{'role': 'user', 'content': [other, {'type': 'text', 'text': 'and this?'}]},
+              {'role': 'assistant', 'content': [{'type': 'text', 'text': warning}]},
+              {'role': 'user', 'content': 'no, leave it out'}]
+        for _ in range(2):  # kept out, and not asked about again in this chat
+            s, text, sent = self.ask(no)
+            self.assertNotIn('R0lGODlhAQAB', json.dumps(sent))
+            self.assertIn('chose not to share it', json.dumps(sent))
+        s, w3, sent = self.ask(no + [{'role': 'assistant', 'content': 'OK.'},  # attached again: asked again
+                                     {'role': 'user', 'content': [other, {'type': 'text', 'text': 'this one'}]}])
+        self.assertEqual((sent, "IO can't redact" in w3), (None, True))
 
     def test_06_direct_read_of_attachment_withheld(self):
         msgs = [{'role': 'user', 'content': 'look at the file'},
@@ -209,6 +235,18 @@ class GatewayTest(unittest.TestCase):
         s, text, sent = self.ask(msgs, stream=False)
         self.assertEqual(self.leaked(sent, ['Zubin', 'Taraporewala', '9811122233']), [])
         self.assertIn('io_open', json.dumps(sent))
+        # a PDF attached in the chat and read by the model: the same warning first, then sent as it is
+        pdf = [{'role': 'user', 'content': 'summarise the report'},
+               {'role': 'assistant', 'content': [{'type': 'tool_use', 'id': 't2', 'name': 'Read',
+                                                  'input': {'file_path': '/home/x/.config/Claude-3p/s/uploads/report.pdf'}}]},
+               {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 't2',
+                                             'content': 'Facility deliveries rose to 812 in March'}]}]
+        s, warning, sent = self.ask(pdf, stream=False)
+        self.assertIsNone(sent)
+        self.assertIn('report.pdf', warning)
+        s, text, sent = self.ask(pdf + [{'role': 'assistant', 'content': warning},
+                                        {'role': 'user', 'content': 'yes'}], stream=False)
+        self.assertIn('812 in March', json.dumps(sent))
 
     def test_07_dataset_needs_consent(self):
         s, _, d = self.req('POST', '/io/datasets', key=self.key, raw=b'Name,Phone\nRavi Desai,9000000001\n',

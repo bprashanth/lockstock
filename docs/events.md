@@ -90,6 +90,10 @@ On the day: watch `~/lockstock-data/<person>/gateway.jsonl` (calls) and `usage.j
 - **Dashboards are links, never files.** Desktop can show a file the model wrote as a result card, and a dashboard
   saved that way can't load its data. The gateway now withholds the file-writing tools, so the only result is the
   IO link (owner's laptop run, 12-01).
+- **Pictures and PDFs are not redacted.** Only spreadsheets go through IO's review. When someone attaches a
+  picture or PDF, IO answers in the chat first: "IO can't redact PDFs or pictures. If you go on, the AI model (an
+  outside company) sees all of report.pdf, as it is. Reply yes, I'm fine with this to send it." Anything else
+  keeps it out of that chat. Tell people to use test files only.
 - **A big file takes a while to check.** The drop page shows upload progress, then a ticking
   "Performing privacy checks…" step. A 5,000-row, five-sheet file took about 18 s on the server, before upload time.
 - **Links don't expire.** Drop, dashboard and export links work until rotated. That's fine for test data, not

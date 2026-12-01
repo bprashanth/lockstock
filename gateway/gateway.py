@@ -49,10 +49,9 @@ CF_ACCESS = Path(os.environ.get('LOCKSTOCK_CF_ACCESS', '~/.config/idlisseus/lock
 WITHHELD_TOOLS = {'mcp__cowork__screenshot_artifact', 'mcp__cowork__screenshot_file_preview',
                   'Write', 'Edit', 'NotebookEdit', 'mcp__cowork__present_files',
                   'mcp__cowork__create_artifact', 'mcp__cowork__update_artifact'}
-IMAGE_NOTE = '[An image was withheld by IO privacy: pictures can hold private values that codes cannot cover.]'
 
 
-UPLOAD_NOTE = ('[Withheld by IO privacy: attached files are opened only through IO, which asks the person what to '
+UPLOAD_NOTE = ('[Withheld by IO privacy: attached spreadsheets are opened only through IO, which asks the person what to '
                'share. Call io_add_file and give the person its link (or, if offered, io_open with this path).]')
 READ_TOOLS = {'Read', 'Grep', 'NotebookRead'}
 
@@ -72,38 +71,126 @@ def drop_unsigned_thinking(messages):
     return n
 
 
-def withhold_uploads(messages):
-    """Fail closed on attachments: the result of any local read of a file in Desktop's uploads folder is replaced
-    with a note, whatever the model chose to do. Returns the count."""
-    ids = set()
-    for m in messages:
-        for b in m.get('content', []) if isinstance(m.get('content'), list) else []:
-            if isinstance(b, dict) and b.get('type') == 'tool_use' and b.get('name') in READ_TOOLS:
-                if '/uploads/' in json.dumps(b.get('input', {})).replace('\\\\', '/'):
-                    ids.add(b.get('id'))
-    n = 0
-    for m in messages:
-        for b in m.get('content', []) if isinstance(m.get('content'), list) else []:
-            if isinstance(b, dict) and b.get('type') == 'tool_result' and b.get('tool_use_id') in ids:
-                b['content'] = [{'type': 'text', 'text': UPLOAD_NOTE}]
-                n += 1
-    return n
+# Pictures, PDFs and other files that aren't spreadsheets: IO can't code them, so they go to the model as they are,
+# but only after the person says so in the chat (owner's choice, 2026-12-01). Spreadsheets still go through IO.
+SHEET_FILE = re.compile(r'\.(xlsx|xlsm|xls|csv)$', re.I)
+WARN_HEAD = "IO can't redact PDFs or pictures."
+WARN_YES = "yes, I'm fine with this"
+NOT_SENT_NOTE = ('[Not sent to the AI model: IO can\'t redact this file, and the person chose not to share it as it '
+                 'is. Work without it; to share it after all, they attach it again.]')
 
 
-def withhold_images(node):
-    """Replace image and document blocks anywhere in the conversation with a short note. Returns the count."""
-    n = 0
-    if isinstance(node, list):
-        for i, item in enumerate(node):
-            if isinstance(item, dict) and item.get('type') in ('image', 'document'):
-                node[i] = {'type': 'text', 'text': IMAGE_NOTE}
-                n += 1
-            else:
-                n += withhold_images(item)
-    elif isinstance(node, dict):
-        for v in node.values():
-            n += withhold_images(v)
-    return n
+def _blocks(m):
+    return [b for b in m.get('content', []) if isinstance(b, dict)] if isinstance(m.get('content'), list) else []
+
+
+def _text_of(m):
+    """What the person typed in a message: its text, without Desktop's system reminders or tool results."""
+    c = m.get('content')
+    text = c if isinstance(c, str) else ' '.join(b.get('text', '') for b in _blocks(m) if b.get('type') == 'text')
+    return re.sub(r'<system-reminder>.*?</system-reminder>', '', text, flags=re.S).strip()
+
+
+def find_attachments(messages):
+    """Every file in the conversation that the model would see directly: picture and PDF blocks, and results of
+    reading a file from Desktop's uploads folder. Each: {'msg', 'fp' (stable id), 'label', 'sheet', 'replace'}."""
+    reads = {}
+    for m in messages:
+        for b in _blocks(m):
+            if b.get('type') == 'tool_use' and b.get('name') in READ_TOOLS:
+                found = re.search(r'[^"]*/uploads/[^"]+', json.dumps(b.get('input', {})).replace('\\\\', '/'))
+                if found:
+                    reads[b.get('id')] = found.group(0)
+    out = []
+
+    def setter(container, key):
+        def replace(note):
+            container[key] = {'type': 'text', 'text': note} if isinstance(container, list) else [
+                {'type': 'text', 'text': note}]
+        return replace
+
+    def walk(node, i):
+        if isinstance(node, list):
+            for j, item in enumerate(node):
+                if isinstance(item, dict) and item.get('type') in ('image', 'document'):
+                    fp = 'block:' + hashlib.sha256(json.dumps(item.get('source'), sort_keys=True).encode()).hexdigest()[:20]
+                    kind = 'the PDF' if item.get('type') == 'document' else 'the picture'
+                    label = f"{kind} {item['title']}" if item.get('title') else kind
+                    out.append({'msg': i, 'fp': fp, 'label': label, 'sheet': False, 'replace': setter(node, j)})
+                elif isinstance(item, dict) and item.get('type') == 'tool_result' and item.get('tool_use_id') in reads:
+                    path = reads[item['tool_use_id']]
+                    out.append({'msg': i, 'fp': 'upload:' + path, 'label': path.rsplit('/', 1)[-1],
+                                'sheet': bool(SHEET_FILE.search(path)), 'replace': setter(item, 'content')})
+                else:
+                    walk(item, i)
+        elif isinstance(node, dict):
+            for v in node.values():
+                walk(v, i)
+
+    for i, m in enumerate(messages):
+        walk(m.get('content'), i)
+    return out
+
+
+def screen_attachments(messages, state_file, may_warn):
+    """Spreadsheets read directly are always withheld (they go through IO's review). Any other file is sent as it
+    is once the person has answered our warning with "yes"; any other answer keeps it out of this chat. Returns the
+    warning to show instead of calling the model, or None. The answers are kept per person in state_file."""
+    found = find_attachments(messages)
+    try:
+        state = json.loads(state_file.read_text())
+    except (OSError, ValueError):
+        state = {}
+    # Desktop adds a "system" message after the person's (2026-12-01), so the newest turn is the last user or
+    # assistant message, not the last message.
+    turns = [i for i, m in enumerate(messages) if m.get('role') in ('user', 'assistant')]
+    last, prev = (turns[-1] if turns else -1), (turns[-2] if len(turns) > 1 else -1)
+    answer = None
+    if prev >= 0 and messages[last].get('role') == 'user' and messages[prev].get('role') == 'assistant' \
+            and WARN_HEAD in _text_of(messages[prev]):
+        answer = bool(re.match(r'\W*yes\b', _text_of(messages[last]), re.I))
+    changed = False
+    for a in found:
+        if not a['sheet'] and a['fp'] not in state and answer and a['msg'] < prev:
+            state[a['fp']] = 'allowed'  # only a yes is kept: a "no" file stays out of this chat, and is asked
+            changed = True              # about again if attached again
+    if changed:
+        write_private(state_file, json.dumps(state, indent=1))
+    new = [a for a in found if not a['sheet'] and a['fp'] not in state and a['msg'] >= last]
+    if new and may_warn:
+        names = ', '.join(dict.fromkeys(a['label'] for a in new))
+        return (f"**{WARN_HEAD}** If you go on, the AI model (an outside company) sees all of {names}, as it is.\n\n"
+                f"Reply **{WARN_YES}** to send it. Anything else keeps it out.")
+    for a in found:
+        if a['sheet']:
+            a['replace'](UPLOAD_NOTE)
+        elif state.get(a['fp']) != 'allowed':
+            a['replace'](NOT_SENT_NOTE)
+    return None
+
+
+def warning_reply(h, obj, model, text):
+    """Answer Desktop ourselves, in the shape the model would have, without calling it."""
+    msg = {'id': 'msg_io_' + secrets.token_hex(8), 'type': 'message', 'role': 'assistant', 'model': model,
+           'content': [], 'stop_reason': None, 'stop_sequence': None, 'usage': {'input_tokens': 0, 'output_tokens': 0}}
+    if obj.get('stream'):
+        events = [{'type': 'message_start', 'message': msg},
+                  {'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'text', 'text': ''}},
+                  {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'text_delta', 'text': text}},
+                  {'type': 'content_block_stop', 'index': 0},
+                  {'type': 'message_delta', 'delta': {'stop_reason': 'end_turn', 'stop_sequence': None},
+                   'usage': {'output_tokens': 0}},
+                  {'type': 'message_stop'}]
+        data, ctype = ''.join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events).encode(), 'text/event-stream'
+    else:
+        data = json.dumps({**msg, 'content': [{'type': 'text', 'text': text}], 'stop_reason': 'end_turn'}).encode()
+        ctype = 'application/json'
+    h.send_response(200)
+    h.send_header('Content-Type', ctype)
+    h.send_header('Content-Length', str(len(data)))
+    h.end_headers()
+    h.wfile.write(data)
+
 
 # What Desktop is offered, and the upstream model each name stands for. Desktop shows the first as default.
 MODELS = json.loads(os.environ.get('LOCKSTOCK_MODELS', 'null') or 'null') or [
@@ -347,8 +434,12 @@ class Gateway:
                 add_note(obj)
             if isinstance(obj.get('tools'), list):
                 obj['tools'] = [t for t in obj['tools'] if t.get('name') not in WITHHELD_TOOLS]
-            entry['images_withheld'] = withhold_images(obj.get('messages', []))
-            entry['uploads_withheld'] = withhold_uploads(obj.get('messages', []))
+            warning = screen_attachments(obj.get('messages', []), DATA / user / 'workspace' / 'attachments.json',
+                                         may_warn=path == '/v1/messages')
+            if warning:
+                entry['status'] = 'attachment_warning'
+                self.log(user, entry)
+                return warning_reply(h, obj, entry['model_asked'] or MODELS[0]['id'], warning)
             entry['unsigned_thinking_dropped'] = drop_unsigned_thinking(obj.get('messages', []))
         if path == '/v1/messages':
             spent = self.usage.spent_usd(user)

@@ -73,7 +73,9 @@ For events, the same tools run on IO (`gateway/hosted_mcp.py`) and the person dr
   installed at `/etc/claude-desktop/managed-settings.json`. It sets the gateway, the models and the IO MCP; turns
   off Code, telemetry and the shell tool; and points at a credential helper that reads the person's IO key.
 - **The gateway** checks the IO key, swaps in the idli-remote key, and adds a short note telling the model what
-  codes are. It withholds images and screenshot tools, and withholds any local read of an attached file. Then it
+  codes are. It removes screenshot tools and withholds any local read of an attached spreadsheet (those go
+  through IO's review). A picture or PDF is sent as it is only after the person answers IO's warning in the chat
+  with "yes, I'm fine with this" (since 2026-12-01; before, they were always withheld). Then it
   hands the request to io's masking proxy (`io/desktop/lib/ccproxy.py`, imported, not copied). The proxy does the
   masking, the streamed restore and the refusal when a known value would still leave.
 - **The IO service** keeps the original files and the vault, using io's `privacy.py` for suggestions, codes and the
@@ -120,8 +122,9 @@ Seen on the wire ([19](shots/19-xlsx-answer.png)):
 - Docs: on a computer that can run the Cowork VM, Chat turns on "advanced file analysis" by itself. Claude would
   then parse the file in a sandbox and send its contents out the same way. That is why the managed config
   disables the shell tool (`disabledBuiltinTools: ["Bash"]`).
-- Images and screenshots can't be masked. The gateway replaces image and document blocks with a note, and removes
-  the `screenshot_artifact` and `screenshot_file_preview` tools from what the model is offered.
+- Images and screenshots can't be masked. The gateway removes the `screenshot_artifact` and
+  `screenshot_file_preview` tools. A picture or PDF the person attaches gets IO's warning in the chat first ("IO
+  can't redact PDFs or pictures… Reply yes, I'm fine with this to send it"); only a yes sends it, as it is.
 
 So the reliable place to intercept is not the attachment itself. It is the IO MCP, which Claude calls with the
 path. Claude did call it on its own for both the .xlsx and the .csv ([23](shots/23-io-open.png)), but that is the
@@ -206,7 +209,7 @@ live session: 46 requests, 0 hits. On the event path (12-01): 10 requests, 0 of 
 - refusal of unknown keys, and the upstream key swap;
 - typed values coded, then restored across 3-character stream chunks;
 - history coded again;
-- images and screenshot tools withheld;
+- a picture or PDF waits for the person's yes; screenshot tools withheld;
 - a direct read of an attachment withheld;
 - consent required before any query;
 - `substr`, `length`, `upper` and `string_agg` on hidden columns, which return only code fragments because queries
