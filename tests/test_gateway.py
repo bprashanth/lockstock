@@ -348,5 +348,24 @@ class GatewayTest(unittest.TestCase):
         self.assertNotIn('Farida', res)
 
 
+
+
+class UnsignedThinking(unittest.TestCase):
+    def test_15_unsigned_thinking_is_dropped_signed_kept(self):
+        import importlib.util
+        sys.path.insert(0, str(ROOT / 'gateway'))
+        spec = importlib.util.spec_from_file_location('gw', ROOT / 'gateway' / 'gateway.py')
+        gw = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gw)
+        drop_unsigned_thinking = gw.drop_unsigned_thinking
+        msgs = [{'role': 'user', 'content': 'hi'},
+                {'role': 'assistant', 'content': [{'type': 'thinking', 'thinking': 'Ramesh Pawar…', 'signature': ''},
+                                                  {'type': 'thinking', 'thinking': 'ok', 'signature': 'sig'},
+                                                  {'type': 'text', 'text': 'NAME_001'}]},
+                {'role': 'assistant', 'content': [{'type': 'thinking', 'thinking': 'x', 'signature': ''}]}]
+        self.assertEqual(drop_unsigned_thinking(msgs), 2)
+        self.assertEqual([b['type'] for b in msgs[1]['content']], ['thinking', 'text'])
+        self.assertEqual(msgs[2]['content'], [{'type': 'text', 'text': '(thinking)'}])
+
 if __name__ == '__main__':
     unittest.main()

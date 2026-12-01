@@ -44,6 +44,21 @@ UPLOAD_NOTE = ('[Withheld by IO privacy: attached files are opened only through 
 READ_TOOLS = {'Read', 'Grep', 'NotebookRead'}
 
 
+def drop_unsigned_thinking(messages):
+    """Open-weights models (DeepSeek via idli-remote) return reasoning as thinking blocks with an empty signature.
+    io's masker leaves thinking blocks alone because Claude's are signed and can't be edited, so an unsigned one would
+    go back out with real values in it (io's leak check refused it, 2026-12-01). Nothing can verify an unsigned block
+    and no model needs its old reasoning back, so earlier turns' unsigned thinking is dropped."""
+    n = 0
+    for m in messages:
+        if m.get('role') == 'assistant' and isinstance(m.get('content'), list):
+            keep = [b for b in m['content'] if not (isinstance(b, dict) and b.get('type') == 'thinking'
+                                                     and not b.get('signature'))]
+            n += len(m['content']) - len(keep)
+            m['content'] = keep or [{'type': 'text', 'text': '(thinking)'}]
+    return n
+
+
 def withhold_uploads(messages):
     """Fail closed on attachments: the result of any local read of a file in Desktop's uploads folder is replaced
     with a note, whatever the model chose to do. Returns the count."""
@@ -84,6 +99,10 @@ MODELS = json.loads(os.environ.get('LOCKSTOCK_MODELS', 'null') or 'null') or [
     {'id': 'deepseek/deepseek-v4.1-flash', 'display_name': 'DeepSeek V4.1 Flash (open weights)'},
 ]
 ALLOWED_MODELS = {m['id'] for m in MODELS}
+# Which upstream model actually answers each name Desktop asks for. Desktop only lists Claude names, so an
+# open-weights model (or another provider's) is served under one of them, e.g. {"anthropic/claude-haiku-5.5":
+# "deepseek/deepseek-v4.1-flash"}.
+ROUTES = json.loads(os.environ.get('LOCKSTOCK_ROUTES', '{}') or '{}')
 
 # Told to the model on every request, so codes read as the people and places they stand for.
 CODES_NOTE = ('IO privacy: private values in this conversation (names, phone numbers, IDs, places) were replaced '
@@ -290,6 +309,7 @@ class Gateway:
         entry['model_asked'] = obj.get('model')
         if obj.get('model') not in ALLOWED_MODELS:
             obj['model'] = MODELS[0]['id']
+        obj['model'] = ROUTES.get(obj['model'], obj['model'])
         entry['model'] = obj['model']
         if path in ('/v1/messages', '/v1/messages/count_tokens') and who.get('mode', 'protect') == 'protect':
             if path == '/v1/messages':
@@ -298,6 +318,7 @@ class Gateway:
                 obj['tools'] = [t for t in obj['tools'] if t.get('name') not in WITHHELD_TOOLS]
             entry['images_withheld'] = withhold_images(obj.get('messages', []))
             entry['uploads_withheld'] = withhold_uploads(obj.get('messages', []))
+            entry['unsigned_thinking_dropped'] = drop_unsigned_thinking(obj.get('messages', []))
         if path == '/v1/messages':
             spent = self.usage.spent_usd(user)
             if spent >= who.get('budget_usd', 5.0):
