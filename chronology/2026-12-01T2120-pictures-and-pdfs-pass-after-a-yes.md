@@ -36,3 +36,21 @@ Until now the gateway withheld every picture and PDF block, and every direct rea
 
 ## Not touched
 silo, Cloudflare, Docker Hub. Nothing pushed. The live gateway was restarted with this.
+
+## Later: one rule for pictures and PDFs (about 21:35 to 21:45)
+The owner: "make them work consistently, same rules for images and pdfs"; how many past messages are sent; and,
+after attaching a screenshot on their laptop, the thinking showed its path: "does that mean it read it?"
+- **Same rule:** a picture or PDF is known by a hash of its bytes wherever it appears, in the person's message
+  or in the result of Desktop reading it (a PDF read comes back as a `document` block, a picture as an `image`
+  block). Before, an attached PDF was known by its path in that chat's uploads folder, so each chat asked again
+  while a picture's yes carried over. Now a yes holds for the same file in any chat; a no is never kept. Other
+  attached files read as text are known by a hash of the text. Test 06: a PDF yes in one chat holds in another.
+- Desktop: the PDF in a new chat was asked about once (new key), yes gave Kishanganj 60% (right); the same PDF
+  in another new chat went through without asking, Nalanda 79% (right). Shots 140–142.
+- **"Did it read it?"** On the owner's run the gateway log shows one model call, then IO's warning 7 s later; no
+  request carrying the picture was forwarded. Shot 140 shows the same thing here: Desktop tells the model a file
+  was attached, the model's thinking says it will read it, Desktop reads it on the laptop, and the result is what
+  IO stops. The name or path of the file does reach the model.
+- **Past messages:** Desktop sends the whole chat on every request and the gateway forwards all of it, coded.
+  On the `e2e` person: 145 requests, median 14 messages, up to 48 (157 KB). A file sent after a yes goes again
+  with each later request in that chat.

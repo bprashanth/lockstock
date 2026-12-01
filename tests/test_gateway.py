@@ -235,18 +235,23 @@ class GatewayTest(unittest.TestCase):
         s, text, sent = self.ask(msgs, stream=False)
         self.assertEqual(self.leaked(sent, ['Zubin', 'Taraporewala', '9811122233']), [])
         self.assertIn('io_open', json.dumps(sent))
-        # a PDF attached in the chat and read by the model: the same warning first, then sent as it is
-        pdf = [{'role': 'user', 'content': 'summarise the report'},
-               {'role': 'assistant', 'content': [{'type': 'tool_use', 'id': 't2', 'name': 'Read',
-                                                  'input': {'file_path': '/home/x/.config/Claude-3p/s/uploads/report.pdf'}}]},
-               {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 't2',
-                                             'content': 'Facility deliveries rose to 812 in March'}]}]
-        s, warning, sent = self.ask(pdf, stream=False)
+        # A PDF attached in the chat: Desktop's Read returns it as a document block. The same rule as a picture:
+        # the warning first, then sent as it is; the yes holds for the same bytes in another chat (another path).
+        doc = {'type': 'document', 'source': {'type': 'base64', 'media_type': 'application/pdf', 'data': 'JVBERi0xLjQK'}}
+        def pdf_chat(session):
+            return [{'role': 'user', 'content': 'summarise the report'},
+                    {'role': 'assistant', 'content': [{'type': 'tool_use', 'id': 't2', 'name': 'Read', 'input': {
+                        'file_path': f'/home/x/.config/Claude-3p/{session}/uploads/report.pdf'}}]},
+                    {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 't2',
+                                                  'content': [{'type': 'text', 'text': 'PDF file read'}, dict(doc)]}]}]
+        s, warning, sent = self.ask(pdf_chat('chat1'), stream=False)
         self.assertIsNone(sent)
         self.assertIn('report.pdf', warning)
-        s, text, sent = self.ask(pdf + [{'role': 'assistant', 'content': warning},
-                                        {'role': 'user', 'content': 'yes'}], stream=False)
-        self.assertIn('812 in March', json.dumps(sent))
+        s, text, sent = self.ask(pdf_chat('chat1') + [{'role': 'assistant', 'content': warning},
+                                                      {'role': 'user', 'content': 'yes'}], stream=False)
+        self.assertIn('JVBERi0xLjQK', json.dumps(sent))
+        s, text, sent = self.ask(pdf_chat('chat2'), stream=False)  # another chat, same file: not asked again
+        self.assertIn('JVBERi0xLjQK', json.dumps(sent))
 
     def test_07_dataset_needs_consent(self):
         s, _, d = self.req('POST', '/io/datasets', key=self.key, raw=b'Name,Phone\nRavi Desai,9000000001\n',

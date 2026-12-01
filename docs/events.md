@@ -93,7 +93,10 @@ On the day: watch `~/lockstock-data/<person>/gateway.jsonl` (calls) and `usage.j
 - **Pictures and PDFs are not redacted.** Only spreadsheets go through IO's review. When someone attaches a
   picture or PDF, IO answers in the chat first: "IO can't redact PDFs or pictures. If you go on, the AI model (an
   outside company) sees all of report.pdf, as it is. Reply yes, I'm fine with this to send it." Anything else
-  keeps it out of that chat. Tell people to use test files only.
+  keeps it out of that chat. A yes holds for that same file (same bytes) in later chats; a no is asked again.
+  Desktop still tells the model a file was attached (its name), and reads it on the laptop; IO stops the
+  contents. Once sent, a file goes again with every later message in that chat. Tell people to use test files
+  only.
 - **A big file takes a while to check.** The drop page shows upload progress, then a ticking
   "Performing privacy checks…" step. A 5,000-row, five-sheet file took about 18 s on the server, before upload time.
 - **Links don't expire.** Drop, dashboard and export links work until rotated. That's fine for test data, not

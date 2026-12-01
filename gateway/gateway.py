@@ -92,16 +92,21 @@ def _text_of(m):
 
 
 def find_attachments(messages):
-    """Every file in the conversation that the model would see directly: picture and PDF blocks, and results of
-    reading a file from Desktop's uploads folder. Each: {'msg', 'fp' (stable id), 'label', 'sheet', 'replace'}."""
+    """Every file in the conversation the model would see directly. One rule for pictures and PDFs, wherever they sit
+    (in the person's message, or in the result of reading a file): each is known by a hash of its bytes, so the same
+    file is the same file in any chat. A spreadsheet read from Desktop's uploads folder is marked 'sheet' (it goes
+    through IO's review); any other uploaded file read as text is known by a hash of that text.
+    Each: {'msg', 'fp', 'label', 'sheet', 'replace'}."""
     reads = {}
     for m in messages:
         for b in _blocks(m):
             if b.get('type') == 'tool_use' and b.get('name') in READ_TOOLS:
-                found = re.search(r'[^"]*/uploads/[^"]+', json.dumps(b.get('input', {})).replace('\\\\', '/'))
+                inp = json.dumps(b.get('input', {})).replace('\\\\', '/')
+                found = re.search(r'"(?:file_path|path|notebook_path)": "([^"]+)"', inp) or re.search(r'[^"]*/uploads/[^"]+', inp)
                 if found:
-                    reads[b.get('id')] = found.group(0)
+                    reads[b.get('id')] = found.group(found.lastindex or 0)
     out = []
+    digest_of = lambda x: hashlib.sha256(json.dumps(x, sort_keys=True).encode()).hexdigest()[:20]
 
     def setter(container, key):
         def replace(note):
@@ -109,23 +114,34 @@ def find_attachments(messages):
                 {'type': 'text', 'text': note}]
         return replace
 
-    def walk(node, i):
+    def walk(node, i, name=None):
         if isinstance(node, list):
             for j, item in enumerate(node):
-                if isinstance(item, dict) and item.get('type') in ('image', 'document'):
-                    fp = 'block:' + hashlib.sha256(json.dumps(item.get('source'), sort_keys=True).encode()).hexdigest()[:20]
+                if not isinstance(item, dict):
+                    walk(item, i, name)
+                elif item.get('type') in ('image', 'document'):
                     kind = 'the PDF' if item.get('type') == 'document' else 'the picture'
-                    label = f"{kind} {item['title']}" if item.get('title') else kind
-                    out.append({'msg': i, 'fp': fp, 'label': label, 'sheet': False, 'replace': setter(node, j)})
-                elif isinstance(item, dict) and item.get('type') == 'tool_result' and item.get('tool_use_id') in reads:
+                    label = name or (f"{kind} {item['title']}" if item.get('title') else kind)
+                    out.append({'msg': i, 'fp': 'file:' + digest_of(item.get('source')), 'label': label,
+                                'sheet': False, 'replace': setter(node, j)})
+                elif item.get('type') == 'tool_result' and item.get('tool_use_id') in reads:
                     path = reads[item['tool_use_id']]
-                    out.append({'msg': i, 'fp': 'upload:' + path, 'label': path.rsplit('/', 1)[-1],
-                                'sheet': bool(SHEET_FILE.search(path)), 'replace': setter(item, 'content')})
+                    base = path.rsplit('/', 1)[-1]
+                    uploaded = '/uploads/' in path
+                    has_file = '"type": "image"' in json.dumps(item) or '"type": "document"' in json.dumps(item)
+                    if uploaded and SHEET_FILE.search(path):
+                        out.append({'msg': i, 'fp': 'sheet:' + path, 'label': base, 'sheet': True,
+                                    'replace': setter(item, 'content')})
+                    elif has_file:
+                        walk(item.get('content'), i, base)
+                    elif uploaded:  # another attached file, read as text
+                        out.append({'msg': i, 'fp': 'file:' + digest_of(item.get('content')), 'label': base,
+                                    'sheet': False, 'replace': setter(item, 'content')})
                 else:
-                    walk(item, i)
+                    walk(item, i, name)
         elif isinstance(node, dict):
             for v in node.values():
-                walk(v, i)
+                walk(v, i, name)
 
     for i, m in enumerate(messages):
         walk(m.get('content'), i)
