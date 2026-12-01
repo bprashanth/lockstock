@@ -90,8 +90,8 @@ On the day: watch `~/lockstock-data/<person>/gateway.jsonl` (calls) and `usage.j
 - **Dashboards are links, never files.** Desktop can show a file the model wrote as a result card, and a dashboard
   saved that way can't load its data. The gateway now withholds the file-writing tools, so the only result is the
   IO link (owner's laptop run, 12-01).
-- **A big file takes a while to check.** The drop page shows upload progress, then a ticking "Checking every
-  column…" step. A 5,000-row, five-sheet file took about 18 s on the server, before upload time.
+- **A big file takes a while to check.** The drop page shows upload progress, then a ticking
+  "Performing privacy checks…" step. A 5,000-row, five-sheet file took about 18 s on the server, before upload time.
 - **Links don't expire.** Drop, dashboard and export links work until rotated. That's fine for test data, not
   for real data.
 - **A sheet's layout can leak into codes.** A second table stacked under the first, shifted a column, put class

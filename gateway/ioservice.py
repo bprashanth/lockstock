@@ -590,7 +590,7 @@ async function check(next, name){
   $('fill').style.width=''; $('fill').className='wait';
   const t0=Date.now();
   const tick=()=>{ const s=Math.round((Date.now()-t0)/1000);
-    show('Checking every column for names, phone numbers and IDs… '+s+'s',
+    show('Performing privacy checks… '+s+'s',
          'Uploaded. A big file takes a minute or two. Keep this tab open; next you choose what to hide.'); };
   tick(); const timer=setInterval(tick, 1000);
   try{
