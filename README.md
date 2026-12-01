@@ -26,12 +26,16 @@ Organiser steps and what is and isn't tested yet: [docs/events.md](docs/events.m
 Needs `../io` checked out beside this repo (its `desktop/.venv` has the Python packages).
 
 ```
-LOCKSTOCK_PUBLIC_URL=https://<io hostname> gateway/ctl.sh start      # or restart / stop
-../io/desktop/.venv/bin/python -I gateway/gateway.py event-config NAME --budget-usd 3 --out io-NAME.json
+gateway/ctl.sh restart            # start / stop / restart; settings in ~/.config/lockstock/gateway.env
+gateway/ctl.sh config NAME 3      # NAME's Desktop file, US$3 budget: ~/lockstock-data/run/io-NAME.json
 ```
 
+- Public address: `https://silo.idli.cc/lockstock`, behind Cloudflare Access (setup in
+  [docs/events.md](docs/events.md)). `gateway.env` sets `LOCKSTOCK_PUBLIC_URL` and `LOCKSTOCK_ROUTES`.
+
 - Upstream: idli-remote, key in `~/.config/idlisseus/openrouter.json`. To answer Desktop's Claude names with
-  another model: `LOCKSTOCK_ROUTES='{"anthropic/claude-sonnet-5.5": "deepseek/deepseek-v4.1-flash"}'`.
+  another model: `LOCKSTOCK_ROUTES='{"anthropic/claude-sonnet-5.5": "deepseek/deepseek-v4.1-flash"}'` in
+  `gateway.env`.
 - State per person (not in Git): `~/lockstock-data/<person>/` holds the workspace (files, vault, minis,
   exports), `gateway.jsonl` and `usage.jsonl`. Keys are in `~/.config/lockstock/keys.json`, stored hashed.
 - `RAW=1 gateway/ctl.sh start` also keeps pre-masking captures. Use it only with synthetic data.

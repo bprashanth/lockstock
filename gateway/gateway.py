@@ -34,6 +34,12 @@ DATA = Path(os.environ.get('LOCKSTOCK_DATA', Path.home() / 'lockstock-data'))
 UPSTREAM_KEY_FILE = Path(os.environ.get('LOCKSTOCK_UPSTREAM_KEY_FILE', Path.home() / '.config' / 'idlisseus' / 'openrouter.json'))
 UPSTREAM = os.environ.get('LOCKSTOCK_UPSTREAM', 'https://openrouter.ai/api')
 PUBLIC_URL = os.environ.get('LOCKSTOCK_PUBLIC_URL', 'http://127.0.0.1:8871').rstrip('/')
+# Behind a shared hostname (https://silo.idli.cc/lockstock) requests arrive with the path prefix; it is stripped
+# before routing, so the gateway also answers unprefixed on 127.0.0.1.
+BASE_PATH = urlsplit(PUBLIC_URL).path.rstrip('/')
+# Cloudflare Access service token for the public hostname: {"client_id", "client_secret"}; event-config puts it in
+# each person's file so Desktop sends it on every model and MCP call. Outsiders without it stop at Cloudflare.
+CF_ACCESS = Path(os.environ.get('LOCKSTOCK_CF_ACCESS', '~/.config/idlisseus/lockstock.json')).expanduser()
 
 # Tools the model is never offered in protected mode: they send pictures of the screen, and pictures can't be masked.
 WITHHELD_TOOLS = {'mcp__cowork__screenshot_artifact', 'mcp__cowork__screenshot_file_preview'}
@@ -236,6 +242,7 @@ class Gateway:
         self.keys = Keys()
         self.usage = Usage(DATA)
         self.raw_log = raw_log
+        self.public_url, self.base_path = PUBLIC_URL, BASE_PATH
         self.proxies = {}
         self.workspaces = {}
         self.lock = threading.Lock()
@@ -377,6 +384,8 @@ class Gateway:
                 pass
 
             def go(self):
+                if BASE_PATH and (self.path == BASE_PATH or self.path.startswith((BASE_PATH + '/', BASE_PATH + '?'))):
+                    self.path = self.path[len(BASE_PATH):] or '/'
                 try:
                     gw.handle(self)
                 except Exception as e:  # never echo request content
@@ -392,16 +401,27 @@ class Gateway:
         return Handler
 
 
+def cf_headers():
+    """The Cloudflare Access service-token headers, or {} when there is no token file (local use)."""
+    if not CF_ACCESS.exists():
+        return {}
+    tok = json.loads(CF_ACCESS.read_text())
+    return {'CF-Access-Client-Id': tok['client_id'], 'CF-Access-Client-Secret': tok['client_secret']}
+
+
 def event_config(key, mcp):
     """Everything stock Claude Desktop needs, as one file the person imports (Developer > Configure Third-Party
     Inference > Import configuration). No admin rights, no terminal, nothing else installed."""
-    return {
+    cf = cf_headers() if PUBLIC_URL.startswith('https://') else {}
+    extra = {'inferenceCustomHeaders': cf} if cf else {}
+    return {**extra,
         'inferenceProvider': 'gateway',
         'inferenceGatewayBaseUrl': PUBLIC_URL,
         'inferenceGatewayApiKey': key,
         'inferenceGatewayAuthScheme': 'bearer',
         'inferenceModels': [m['id'] for m in MODELS if '/claude-' in m['id']],  # Desktop lists only Claude names
         'managedMcpServers': [{'name': 'io', 'transport': 'http', 'url': f'{PUBLIC_URL}/mcp/{mcp}',
+                               **({'headers': cf} if cf else {}),
                                'toolTimeoutSec': 600,
                                'toolPolicy': {'io_add_file': 'allow', 'io_files': 'allow', 'io_read': 'allow',
                                               'io_execute': 'allow', 'io_publish': 'ask', 'io_export': 'allow'}}],
@@ -430,7 +450,9 @@ def main():
     if a.cmd == 'event-config':
         key, mcp = Keys().issue(a.user, budget_usd=a.budget_usd)
         write_private(Path(a.out), json.dumps(event_config(key, mcp), indent=2))
-        print('config for', a.user, 'written to', a.out, '(it holds their key: hand it only to them)')
+        print('config for', a.user, 'at', PUBLIC_URL, 'written to', a.out,
+              '(with the Cloudflare Access token)' if 'inferenceCustomHeaders' in json.loads(Path(a.out).read_text()) else '',
+              '(it holds their key: hand it only to them)')
         return
     if a.cmd == 'issue-key':
         key, _ = Keys().issue(a.user, budget_usd=a.budget_usd)

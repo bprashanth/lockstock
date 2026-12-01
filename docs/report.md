@@ -1,7 +1,7 @@
 # Stock Claude Desktop with IO behind it: what works (POC, 2026-11-30 to 12-01)
 
-*Updated 2026-12-01 morning: an install path for events, open-weights models, and two fixes. See "Changes on
-12-01" at the end of the summary.*
+*Updated 2026-12-01 afternoon: IO is on a public https address behind Cloudflare, and three more fixes. See
+"Changes on 12-01" at the end of the summary.*
 
 The question from [.prompts/v0_claude_desktop.md](../.prompts/v0_claude_desktop.md): can an NGO person use stock
 Claude Desktop, with no Claude account, while IO decides what the model may see?
@@ -28,6 +28,28 @@ Changes on 12-01:
   each name. DeepSeek V4.1 Flash answered a full file question correctly in Desktop. See "Other models" below.
 - **Two fixes.** Open-weights reasoning came back unmasked (fixed in the gateway). io's fuzzy matching took
   minutes once a vault held a few hundred values (fixed in io, same results, ~10× faster).
+- **Afternoon: a public address.** IO now answers at `https://silo.idli.cc/lockstock`, behind its own Cloudflare
+  Access apps (see "On the public address" below). Desktop sends the Cloudflare token from the same imported file.
+  A fresh Desktop on DeepSeek V4.1 Flash, through Cloudflare, did a 3-tab, 320-row school file:
+  - the answer was right (1B, 114.29, 21 students; [103](shots/103-cf-answer.png));
+  - the dashboard matched the file on all 14 classes and the 10 lowest students
+    ([105](shots/105-cf-dashboard.png));
+  - the Excel export was right;
+  - 0 of 1,197 names, parent names, phones and Aadhaar numbers reached the model, across 18 requests.
+
+  It cost about 1.3 US cents.
+- **Three fixes found by that run** (all general, all with tests):
+  1. **A stacked table's header row was coded as names.** The sheet's second table, shifted one column left, put
+     "Class" in the hidden name column, so "Class" went out as `NAME_558`, column name included, and the model
+     couldn't name the column ([101](shots/101-cf-heading-bug.png)). Fixed in io: a row where two or more cells
+     are the sheet's column names is a header row.
+  2. **Dashboards and exports stopped at 200 rows**, the model's per-query limit. They are the person's data, so
+     they now get every row. Before the fix, the dashboard drew wrong averages from 200 of 320 students.
+  3. **Cloudflare cached an Excel export** (it caches `.xlsx` by default) and served it after its link was
+     rotated. Exports now say `no-store`, like every other IO page.
+
+  `io_publish` also had an unclear description of the data file's shape, which DeepSeek misread for a
+  multi-tab file; it is now explicit.
 
 ## How it fits together
 
@@ -232,6 +254,32 @@ Not covered, or not proven:
   - **Checked:** the same output as before on 41 test texts, and io's 106 privacy and proxy tests pass. The
     system prompt now takes 4.8 s instead of ~23 s, once per vault change, since io caches each string.
 
+## On the public address
+
+```
+laptop: Claude Desktop ──https──> Cloudflare (silo.idli.cc) ──tunnel──> DGX router :8185 ──/lockstock/*──> gateway :8871
+```
+
+- **Two Cloudflare Access apps, separate from silo's:**
+  - `silo.idli.cc/lockstock`: lockstock's own service token only.
+  - `/lockstock/drop`, `/consent`, `/m`, `/x`: bypass. These pages open in a browser, which can't send the token,
+    and each carries its own secret link.
+- **Each person's file holds the IO key, their MCP link and the Cloudflare token.** Desktop sends the token on
+  every model and MCP call (`inferenceCustomHeaders`, and `headers` on the MCP entry). Outsiders without it stop
+  at Cloudflare.
+- **Turning off the two apps, or revoking the token, shuts lockstock off without touching silo.**
+- **Checked from outside:**
+  - no token: 403 from Cloudflare;
+  - token but no IO key: 401 from the gateway;
+  - the four page paths answer without the token, and a wrong link gets 403/404.
+- **One thing for the owner:** the lockstock token also opens silo's own routes (`/v1/version` answered with it).
+  Silo's Access policy seems to accept any service token. Limiting it to silo's own token would keep the two
+  apart.
+- **The router rule is in io** (`muse_prefix_proxy.py`, `IDLI_LOCKSTOCK_URL`). The gateway strips the
+  `/lockstock` prefix and still answers unprefixed on `127.0.0.1`.
+- **Settings that must survive a restart** are in `~/.config/lockstock/gateway.env`: the public address, and the
+  routes (both Claude names → DeepSeek V4.1 Flash today).
+
 ## Setup for a new person
 
 **For events, see [events.md](events.md):** install the app, turn on developer mode, import one file, and
@@ -263,7 +311,6 @@ when the budget is spent. Haiku 5.5 is about 20 times cheaper, and Desktop alrea
 - Mac and Windows, including the click-through Import configuration (the file dialog can't hand over files on this
   headless machine; the imported file itself was proven by placing it where the import puts it), and Install as
   app there with gateway mode.
-- The gateway on a real https hostname (needed for the event).
 - Sarvam: the format bridge, auth and model quality.
 - Installing a mini on a phone, and opening it over a real hostname (it needs `https://`, as `privacy.idli.cc`
   already has through the tunnel).
@@ -274,8 +321,7 @@ when the budget is spent. Haiku 5.5 is about 20 times cheaper, and Desktop alrea
 
 ## Next steps
 
-1. Run the gateway on IO's hostname behind the existing Cloudflare tunnel (events.md, step 1). This is the
-   owner's call.
+1. ~~Run the gateway on a public https address~~: done, `https://silo.idli.cc/lockstock` (12-01 afternoon).
 2. A one-machine test on a real Mac and on a Windows PC, following events.md word for word.
 3. Hand out config files without a USB stick: a per-event page that issues one file per person, or Desktop's
    bootstrap URL.

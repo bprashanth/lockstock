@@ -391,7 +391,89 @@ class GatewayTest(unittest.TestCase):
         # the inference side accepts the same person's key
         self.assertEqual(self.req('GET', '/v1/models', key=key)[0], 200)
 
+    def test_18_dashboards_and_exports_get_every_row(self):
+        """The model sees at most 200 rows per query; a dashboard's data file and an Excel export are the person's,
+        and were cut at 200 too (a 320-row attendance sheet drew wrong averages, 2026-12-01)."""
+        cfg_file = self.tmp / 'dana.json'
+        subprocess.run([PY, '-I', str(ROOT / 'gateway' / 'gateway.py'), 'event-config', 'dana', '--out', str(cfg_file)],
+                       env=self.env, check=True, capture_output=True)
+        mcp_path = json.loads(cfg_file.read_text())['managedMcpServers'][0]['url'].split(str(self.port), 1)[1]
+        tool = lambda n, a=None: json.loads(json.loads(self.req('POST', mcp_path, {'jsonrpc': '2.0', 'id': 1,
+            'method': 'tools/call', 'params': {'name': n, 'arguments': a or {}}})[2])['result']['content'][0]['text'])
+        tool('io_add_file')
+        ws = self.tmp / 'data' / 'dana' / 'workspace'
+        t = json.loads((ws / 'drop.json').read_text())['token']
+        csv = 'Name,Score\n' + ''.join(f'Person {i:03d},{i}\n' for i in range(250))
+        nxt = json.loads(self.req('POST', f'/drop/dana?t={t}', raw=csv.encode(), headers={'X-IO-Filename': 's.csv'})[2])['next']
+        self.req('POST', nxt, raw=b'action=approve&hide=Name', headers={'Content-Type': 'application/x-www-form-urlencoded'})
+        ds = tool('io_files')['datasets'][0]['dataset']
+        table = tool('io_read', {'dataset': ds})['sheets'][0]['table']
+        self.assertTrue(tool('io_execute', {'dataset': ds, 'sql': f'SELECT * FROM "{table}"'})['truncated'])
+        tool('io_publish', {'title': 'All', 'html': '<p>x</p>', 'datasets': [ds]})
+        slug = next((ws / 'minis').iterdir())
+        mt = json.loads((slug / 'mini.json').read_text())['token']
+        st, _, body = self.req('GET', f'/m/dana/{slug.name}/data/{ds}.json?t={mt}')
+        self.assertEqual((st, len(json.loads(body)[table]['rows'])), (200, 250))
+        tool('io_export', {'dataset': ds, 'sql': f'SELECT * FROM "{table}"', 'title': 'All'})
+        from openpyxl import load_workbook
+        xlsx = next((ws / 'exports').glob('*/*.xlsx'))
+        self.assertEqual(load_workbook(xlsx).active.max_row, 251)  # heading + 250
+        st, headers, _ = self.req('GET', f'/x/dana/{xlsx.parent.name}/{xlsx.name}')
+        self.assertEqual((st, headers.get('Cache-Control')), (200, 'no-store, private'))  # no shared cache keeps it
 
+
+
+class SharedHostname(unittest.TestCase):
+    def test_17_path_prefix_and_cloudflare_headers(self):
+        """Behind https://<host>/lockstock: prefixed paths route, browser links keep the prefix, and each person's
+        file carries the Cloudflare Access service token on model and MCP calls."""
+        tmp = Path(tempfile.mkdtemp(prefix='lockstock-test-'))
+        fake_port, port = free_port(), free_port()
+        fake = ThreadingHTTPServer(('127.0.0.1', fake_port), Fake)
+        threading.Thread(target=fake.serve_forever, daemon=True).start()
+        (tmp / 'upstream.json').write_text(json.dumps({'api_key': 'UPSTREAM-SECRET'}))
+        (tmp / 'cf.json').write_text(json.dumps({'client_id': 'ID.access', 'client_secret': 'CF-SECRET'}))
+        env = {**os.environ, 'LOCKSTOCK_CONFIG': str(tmp / 'config'), 'LOCKSTOCK_DATA': str(tmp / 'data'),
+               'LOCKSTOCK_UPSTREAM': f'http://127.0.0.1:{fake_port}', 'HOME': str(tmp),
+               'LOCKSTOCK_UPSTREAM_KEY_FILE': str(tmp / 'upstream.json'), 'LOCKSTOCK_CF_ACCESS': str(tmp / 'cf.json'),
+               'IDLI_SCANNER': f'http://127.0.0.1:{fake_port}/scan',
+               'LOCKSTOCK_PUBLIC_URL': 'https://io.example.test/lockstock'}
+        gwpy = str(ROOT / 'gateway' / 'gateway.py')
+        subprocess.run([PY, '-I', gwpy, 'event-config', 'cara', '--out', str(tmp / 'cara.json')],
+                       env=env, check=True, capture_output=True)
+        cfg = json.loads((tmp / 'cara.json').read_text())
+        cf = {'CF-Access-Client-Id': 'ID.access', 'CF-Access-Client-Secret': 'CF-SECRET'}
+        self.assertEqual(cfg['inferenceGatewayBaseUrl'], 'https://io.example.test/lockstock')
+        self.assertEqual(cfg['inferenceCustomHeaders'], cf)
+        self.assertEqual(cfg['managedMcpServers'][0]['headers'], cf)
+        self.assertTrue(cfg['managedMcpServers'][0]['url'].startswith('https://io.example.test/lockstock/mcp/'))
+        proc = subprocess.Popen([PY, '-I', gwpy, 'serve', '--port', str(port)], env=env,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            def req(method, path, raw=None, headers=None):
+                for _ in range(50):
+                    try:
+                        c = http.client.HTTPConnection('127.0.0.1', port, timeout=30)
+                        c.request(method, path, body=raw, headers=headers or {})
+                        r = c.getresponse()
+                        return r.status, dict(r.getheaders()), r.read()
+                    except ConnectionRefusedError:
+                        time.sleep(.2)
+            self.assertEqual(req('GET', '/lockstock/health')[0], 200)
+            self.assertEqual(req('GET', '/health')[0], 200)  # still answers unprefixed on 127.0.0.1
+            self.assertEqual(req('GET', '/lockstockx/health')[0], 401)  # only the exact prefix is stripped
+            mcp = cfg['managedMcpServers'][0]['url'].split('io.example.test', 1)[1]
+            st, _, out = req('POST', mcp, json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params':
+                             {'name': 'io_add_file', 'arguments': {}}}).encode(), {'Content-Type': 'application/json'})
+            self.assertEqual(st, 200)
+            t = json.loads((tmp / 'data' / 'cara' / 'workspace' / 'drop.json').read_text())['token']
+            st, _, out = req('POST', f'/lockstock/drop/cara?t={t}', b'Name,Score\nAsha Rao,3\n', {'X-IO-Filename': 's.csv'})
+            self.assertTrue(json.loads(out)['next'].startswith('/lockstock/consent/cara/'))
+        finally:
+            proc.terminate()
+            proc.wait(5)
+            fake.shutdown()
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 class UnsignedThinking(unittest.TestCase):

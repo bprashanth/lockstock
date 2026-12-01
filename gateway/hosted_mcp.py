@@ -38,7 +38,7 @@ TOOLS = [
                     'the same link. Write codes where real values go; IO puts the real values back only when the '
                     'person opens the link. To load data live instead of embedding it, list the datasets and fetch '
                     '"./data/<dataset>.json" (exactly this relative path, nothing added) from the page: it returns '
-                    '{table: {columns, rows}} with real values. The result has a link code (LINK_001): give it to '
+                    'one entry per sheet, keyed by the table name io_read gave (e.g. {"attendance": {"columns": [...], "rows": [[...]]}}, so data.attendance.rows), with real values. The result has a link code (LINK_001): give it to '
                     'the person exactly as written. The page may not load anything from other websites (no CDNs): '
                     'inline all scripts and styles.',
      'inputSchema': {'type': 'object', 'properties': {

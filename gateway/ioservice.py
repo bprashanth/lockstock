@@ -21,7 +21,8 @@ from lib.privacy_engine.pseudonymize import PseudonymMap, TOKEN_RE, normalise
 
 POLICY_VERSION = 1
 ID_HEADING = re.compile(r'\b(id|phone|mobile|aadha?r|account|ration card)\b', re.I)
-MAX_ROWS = 200
+MAX_ROWS = 200  # rows the model sees per query
+FULL_ROWS = 200_000  # rows a person's export or dashboard gets (the model never sees these)
 
 
 REASONS = [('identifier', 'Its heading says it identifies someone'), ('validator', 'Looks like phone numbers or IDs'),
@@ -245,7 +246,7 @@ class Workspace:
                         'clean the text before calculating or those cells will drop out.'}
 
     # ---------- private queries ----------
-    def query(self, ds, sql, mask=True):
+    def query(self, ds, sql, mask=True, limit=MAX_ROWS):
         """Read-only SQL with DuckDB, inside IO.
 
         mask=True (for the model): runs on the CODED copy, where every hidden cell is already its code. Nothing the
@@ -281,13 +282,13 @@ class Workspace:
             try:
                 cur = con.execute(sql)
                 cols = [d[0] for d in cur.description]
-                rows = cur.fetchmany(MAX_ROWS + 1)
+                rows = cur.fetchmany(limit + 1)
             finally:
                 timer.cancel()
         finally:
             con.close()
-        more = len(rows) > MAX_ROWS
-        rows = [[jsonable(v) for v in r] for r in rows[:MAX_ROWS]]
+        more = len(rows) > limit
+        rows = [[jsonable(v) for v in r] for r in rows[:limit]]
         if mask:  # belt and braces: anything still matching a known value is coded (the gateway checks again)
             vault = self.vault()
             rows = [[self.mask_value(v, vault) for v in r] for r in rows]
@@ -339,7 +340,7 @@ class Workspace:
     def export(self, ds, sql, title):
         from openpyxl import Workbook
         title = self.restore(title)  # the model writes codes; the person's file gets real words
-        result = self.query(ds, sql, mask=False)
+        result = self.query(ds, sql, mask=False, limit=FULL_ROWS)
         wb = Workbook()
         ws = wb.active
         ws.title = re.sub(r'[\[\]:*?/\\]', ' ', title)[:31] or 'Export'
@@ -457,7 +458,7 @@ def handle_public(gw, h, path):
                 if not re.search(r'\.(xlsx|xlsm|xls|csv)$', name, re.I):
                     return send_json(h, 415, {'error': 'Please add an Excel or CSV file.'})
                 ds = ws.add(name, h.rfile.read(n))
-                return send_json(h, 200, {'next': f"/consent/{parts[1]}/{ds}?t={ws.meta(ds)['token']}"})
+                return send_json(h, 200, {'next': f"{gw.base_path}/consent/{parts[1]}/{ds}?t={ws.meta(ds)['token']}"})
             return send_html(h, 200, drop_page())
         if parts[0] == 'm' and len(parts) >= 3:  # /m/<user>/<slug>/[data/<dataset>.json]?t=...
             ws = gw.workspace(parts[1])
@@ -470,7 +471,7 @@ def handle_public(gw, h, path):
                     return send_json(h, 403, {'error': 'not part of this mini'})
                 out = {}
                 for sheet in ws.sheets(ds):
-                    out[table_name(sheet)] = ws.query(ds, f'SELECT * FROM "{table_name(sheet)}"', mask=False)
+                    out[table_name(sheet)] = ws.query(ds, f'SELECT * FROM "{table_name(sheet)}"', mask=False, limit=FULL_ROWS)
                 return send_json(h, 200, out)
             if len(parts) == 4 and parts[3] == 'manifest.webmanifest':  # installable as an app (PWA)
                 return send_json(h, 200, {'name': meta['title'], 'short_name': meta['title'][:12],
@@ -493,7 +494,8 @@ def handle_public(gw, h, path):
             page = page.replace('</head>', head + '</head>', 1) if '</head>' in page else head + page
             # The link's secret, kept for this mini's own data calls only (path-scoped, not readable by scripts).
             return send_html(h, 200, page, csp=True,
-                             cookie=f'io_mini={t}; Path=/m/{parts[1]}/{parts[2]}/; HttpOnly; SameSite=Strict')
+                             cookie=f'io_mini={t}; Path={gw.base_path}/m/{parts[1]}/{parts[2]}/; HttpOnly; SameSite=Strict'
+                                    + ('; Secure' if gw.public_url.startswith('https://') else ''))
         if parts[0] == 'x' and len(parts) == 4:  # /x/<user>/<token>/<name>
             ws = gw.workspace(parts[1])
             parts[3] = unquote(parts[3])
@@ -506,6 +508,10 @@ def handle_public(gw, h, path):
             h.send_header('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
             h.send_header('Content-Disposition', f"attachment; filename*=UTF-8''{quote(parts[3])}")
             h.send_header('Content-Length', str(len(data)))
+            # Real data: never kept by a shared cache (Cloudflare caches .xlsx by default and served a renamed
+            # export from its edge, 2026-12-01).
+            h.send_header('Cache-Control', 'no-store, private')
+            h.send_header('Referrer-Policy', 'no-referrer')
             h.end_headers()
             h.wfile.write(data)
             return True

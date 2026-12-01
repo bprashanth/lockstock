@@ -1,8 +1,9 @@
 # Running lockstock at an event
 
-**Status, 2026-12-01: this is the latest plan for installing at events, and this doc is the authority on it.**
-The whole path was run in stock Claude Desktop on the DGX (Linux arm64). That covers a fresh install, the config
-file, the hosted IO tools, the drop page and a correct answer. **Mac and Windows are not tested yet**: the steps for
+**Status, 2026-12-01 afternoon: this is the latest plan for installing at events, and this doc is the authority on
+it.** IO is live at `https://silo.idli.cc/lockstock` behind Cloudflare. The whole path was run in stock Claude
+Desktop on the DGX (Linux arm64), going out through Cloudflare like a laptop would. That covers a fresh install,
+the config file, the hosted IO tools, the drop page, a correct answer, a dashboard and an Excel export. **Mac and Windows are not tested yet**: the steps for
 them below come from Anthropic's documentation for the same app. What each step rests on is under "What is proven".
 
 ## The idea
@@ -41,16 +42,20 @@ closed.
 ## For organisers
 
 Before the event:
-1. **Give the gateway an https address.** People's laptops can't reach `127.0.0.1`, and Desktop wants https for
-   a remote MCP. Run the gateway behind the Cloudflare tunnel that already serves `privacy.idli.cc`, under a new
-   hostname (say `io.idli.cc`). Start it with that address:
-   `LOCKSTOCK_PUBLIC_URL=https://io.idli.cc gateway/ctl.sh start`. Config files, review links and dashboard links
-   are all built from this address. **Not done yet: it's the owner's call.**
-2. **Make one file per participant:**
-   `../io/desktop/.venv/bin/python -I gateway/gateway.py event-config asha --budget-usd 3 --out io-asha.json`.
-   Each file has the person's own key, their budget and their MCP link. Hand each file only to its person (USB
+1. **The https address is done:** `https://silo.idli.cc/lockstock`. It goes through the Cloudflare tunnel to the
+   DGX router, which sends `/lockstock/*` to the gateway. There are two Cloudflare Access apps:
+   - **lockstock:** `silo.idli.cc/lockstock`, Service Auth, lockstock's own service token only;
+   - **lockstock-pages:** `/lockstock/drop`, `/consent`, `/m` and `/x`, Bypass, because they open in a browser and
+     carry their own secret links.
+
+   Turning these off, or revoking the token, shuts lockstock off without touching silo. The token is in
+   `~/.config/idlisseus/lockstock.json`, and every config file carries it. The address and model routes that the
+   gateway starts with are in `~/.config/lockstock/gateway.env`.
+2. **Make one file per participant:** `gateway/ctl.sh config asha 3` writes `~/lockstock-data/run/io-asha.json`.
+   Each file has the person's own key, their budget (US$3 here), their MCP link and the Cloudflare token. Hand each file only to its person (USB
    stick, or a direct message). Anyone with the file can spend that budget.
-3. **Choose the model.** By default Desktop's two names (`anthropic/claude-sonnet-5.5`, `anthropic/claude-haiku-5.5`)
+3. **Choose the model.** Today both names go to DeepSeek V4.1 Flash (`LOCKSTOCK_ROUTES` in `gateway.env`), at
+   about a cent for a full file question, dashboard and export. Without routes, Desktop's two names (`anthropic/claude-sonnet-5.5`, `anthropic/claude-haiku-5.5`)
    go to those Claude models on idli-remote. To serve them from an open-weights model instead, start the gateway
    with `LOCKSTOCK_ROUTES='{"anthropic/claude-sonnet-5.5": "deepseek/deepseek-v4.1-flash"}'`. Desktop's menu
    keeps showing the Claude name, whichever model answers; tell people which model they are really using.
@@ -70,10 +75,20 @@ On the day: watch `~/lockstock-data/<person>/gateway.jsonl` (calls) and `usage.j
 | Claude asks for the file through IO and shows a real link | **Seen.** | [85](shots/85-add-file-link.png), [86](shots/86-click-link.png) |
 | Drop page, then review, then share | **Seen** (choosing the file in a browser driven by `tests/desktop/drop_and_share.py`). Dragging a file by hand isn't tested. | [88](shots/88-drop-page.png), [89](shots/89-drop-review.png), [90](shots/90-drop-shared.png) |
 | Correct answer, private values kept back | **Seen.** 200 applicants, 8 cities tied at 25, all averages match the file. 0 of 600 names, phones and emails reached the model. | [93](shots/93-event-answer.png) |
-| Remote MCP over plain http | Only on `127.0.0.1`. Use https for the event. | |
+| Over the public address, through Cloudflare | **Seen.** Desktop accepted the Cloudflare token in the imported file and sent it on model and MCP calls. A 3-tab, 320-row file: right answer, right dashboard (14 classes, 10 lowest students), right export. 0 of 1,197 private values reached the model. | [100](shots/100-cf-link.png), [102](shots/102-cf-review-tabs.png), [103](shots/103-cf-answer.png), [104](shots/104-cf-links.png), [105](shots/105-cf-dashboard.png) |
+| Outsiders | **Checked.** No token: Cloudflare 403. Token but no IO key: 401. Pages without the token: they open, but a wrong link gets 403/404. | |
 | Mac, Windows | **Not tested.** | |
 
 ## Known rough edges
+
+- **Desktop may warn about the Cloudflare token.** Its config checker flags a header named like a secret
+  (`CF-Access-Client-Secret`) and suggests a helper script instead. On Linux, with the file placed in the library,
+  nothing was shown and it worked. What the Import button shows on a Mac or PC isn't seen yet.
+- **Links don't expire.** Drop, dashboard and export links work until rotated. That's fine for test data, not
+  for real data.
+- **A sheet's layout can leak into codes.** A second table stacked under the first, shifted a column, put class
+  labels ("5A") in the hidden name column, so the model saw classes as codes too. The answers stay right because
+  codes are consistent, and people see real values. The header row itself is fixed.
 
 - **Developer mode** is the only way into the setup window without IT tools. Anthropic warns "Only enable this if
   you know what you're doing". Say so to people, and tell them they can turn it off afterwards (Developer → Open
