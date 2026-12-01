@@ -148,11 +148,16 @@ class GatewayTest(unittest.TestCase):
             url = st['_url'].split(str(self.port), 1)[1]
             s, _, page = self.req('GET', url)
             self.assertEqual(s, 200)
-            boxes = re.findall(r"name='hide' value='([^']+)' checked", page.decode())
+            boxes = self.suggested(page)
             form = '&'.join(['action=approve'] + ['hide=' + urllib.request.quote(b) for b in boxes])
             s, _, _ = self.req('POST', url, raw=form.encode(), headers={'Content-Type': 'application/x-www-form-urlencoded'})
             self.assertEqual(s, 200)
         return st['dataset']
+
+    def suggested(self, page):
+        """The columns the review page starts with hidden (its grid data is JSON in the page)."""
+        data = re.search(r'<script id=data type="application/json">(.*?)</script>', page.decode(), re.S).group(1)
+        return json.loads(data)['hidden']
 
     def leaked(self, body, values):
         text = json.dumps(body, ensure_ascii=False).lower()
@@ -420,6 +425,66 @@ class GatewayTest(unittest.TestCase):
         self.assertEqual(load_workbook(xlsx).active.max_row, 251)  # heading + 250
         st, headers, _ = self.req('GET', f'/x/dana/{xlsx.parent.name}/{xlsx.name}')
         self.assertEqual((st, headers.get('Cache-Control')), (200, 'no-store, private'))  # no shared cache keeps it
+
+    def test_19_review_page_preview_shows_what_leaves_and_saves_nothing(self):
+        """The review page is the file as a grid; Preview codes it exactly as the model would get it, for columns not
+        chosen yet, without saving a choice or a code."""
+        cfg_file = self.tmp / 'erin.json'  # a person of their own: alice approved this file in test 08
+        subprocess.run([PY, '-I', str(ROOT / 'gateway' / 'gateway.py'), 'event-config', 'erin', '--out', str(cfg_file)],
+                       env=self.env, check=True, capture_output=True)
+        mcp_path = json.loads(cfg_file.read_text())['managedMcpServers'][0]['url'].split(str(self.port), 1)[1]
+        tool = lambda n, a=None: json.loads(json.loads(self.req('POST', mcp_path, {'jsonrpc': '2.0', 'id': 1,
+            'method': 'tools/call', 'params': {'name': n, 'arguments': a or {}}})[2])['result']['content'][0]['text'])
+        tool('io_add_file')
+        ws = self.tmp / 'data' / 'erin' / 'workspace'
+        t = json.loads((ws / 'drop.json').read_text())['token']
+        url = json.loads(self.req('POST', f'/drop/erin?t={t}', raw=FIXTURE.read_bytes(),
+                                  headers={'X-IO-Filename': 'household_survey.xlsx'})[2])['next']
+        s, _, page = self.req('GET', url)
+        self.assertEqual(s, 200)
+        hide = self.suggested(page)
+        self.assertIn('Head of household', hide)
+        before = {p: p.read_bytes() for p in ws.rglob('*.json')}
+        s, _, d = self.req('POST', url, raw=json.dumps({'action': 'preview', 'hide': hide + ['not a column']}).encode(),
+                           headers={'Content-Type': 'application/json'})
+        self.assertEqual(s, 200, d)
+        sheets = json.loads(d)['sheets']
+        self.assertEqual(self.leaked(sheets, PRIVATE['names'] + PRIVATE['phones'] + PRIVATE['ids']), [])
+        rows = sheets['Households']['rows']
+        self.assertTrue(any(re.fullmatch(r'NAME_\d{3}', str(v)) for r in rows for v in r))
+        self.assertTrue(all(sheets['Households']['changed'][i] for i in range(len(rows))))  # every row has a coded cell
+        # Showing a column again shows it as it is.
+        s, _, d = self.req('POST', url, raw=json.dumps({'action': 'preview', 'hide': []}).encode(),
+                           headers={'Content-Type': 'application/json'})
+        self.assertIn(PRIVATE['names'][0], d.decode())
+        self.assertEqual(before, {p: p.read_bytes() for p in ws.rglob('*.json')})  # no choice and no code was saved
+        self.assertFalse(tool('io_files')['datasets'][0]['approved'])
+
+    def test_20_a_file_laid_out_like_one_reviewed_before_starts_with_those_choices(self):
+        """Next month's sheet (same columns, new rows) comes up with what the person chose last time, not our
+        suggestions: io remembered choices by a sheet's column names too. The same bytes again are the same file."""
+        cfg_file = self.tmp / 'finn.json'
+        subprocess.run([PY, '-I', str(ROOT / 'gateway' / 'gateway.py'), 'event-config', 'finn', '--out', str(cfg_file)],
+                       env=self.env, check=True, capture_output=True)
+        mcp_path = json.loads(cfg_file.read_text())['managedMcpServers'][0]['url'].split(str(self.port), 1)[1]
+        self.req('POST', mcp_path, {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {'name': 'io_add_file', 'arguments': {}}})
+        t = json.loads((self.tmp / 'data' / 'finn' / 'workspace' / 'drop.json').read_text())['token']
+        drop = lambda body: json.loads(self.req('POST', f'/drop/finn?t={t}', raw=body.encode(),
+                                                headers={'X-IO-Filename': 'm.csv'})[2])['next']
+        april = 'Name,Phone,Score\nAsha Rao,9811122233,4\nRavi Kumar,9822233344,7\nMeena Iyer,9833344455,5\n'
+        url = drop(april)
+        self.assertIn('Phone', self.suggested(self.req('GET', url)[2]))  # our suggestion: hide the phone numbers
+        self.req('POST', url, raw=b'action=approve&hide=Name', headers={'Content-Type': 'application/x-www-form-urlencoded'})
+        self.assertEqual(drop(april), url)  # the same file again: same id, same link
+        may = 'Score,Phone,Name\n6,9844455566,Kiran Das\n3,9855566677,Lata Bose\n9,9866677788,Om Prakash\n'
+        url2 = drop(may)
+        self.assertNotEqual(url2, url)
+        page = self.req('GET', url2)[2]
+        self.assertEqual(self.suggested(page), ['Name'])  # their choice, not ours
+        self.assertIn('you hid it last time', page.decode())
+        other = 'Name,Phone\nZia Khan,9877788899\nUma Devi,9888899900\nRaj Sen,9899900011\n'
+        self.assertIn('Phone', self.suggested(self.req('GET', drop(other))[2]))  # a different layout: our suggestions
+
 
 
 

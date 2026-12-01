@@ -23,6 +23,7 @@ POLICY_VERSION = 1
 ID_HEADING = re.compile(r'\b(id|phone|mobile|aadha?r|account|ration card)\b', re.I)
 MAX_ROWS = 200  # rows the model sees per query
 FULL_ROWS = 200_000  # rows a person's export or dashboard gets (the model never sees these)
+PREVIEW_ROWS = 100  # rows per sheet on the review page
 
 
 REASONS = [('identifier', 'Its heading says it identifies someone'), ('validator', 'Looks like phone numbers or IDs'),
@@ -135,17 +136,44 @@ class Workspace:
         frames, _ = privacy.fk.raw_sheets(str(self.root / self.file_key(ds)))
         return frames
 
+    @staticmethod
+    def layout_key(columns):
+        """A sheet's layout: its column names, in any order (io's header_key). Next month's file has the same one."""
+        return hashlib.sha256('|'.join(sorted(str(c).strip().lower() for c in columns)).encode()).hexdigest()[:16]
+
+    def earlier_choices(self, ds):
+        """layout -> the columns hidden, from the newest approved file with a sheet of that layout."""
+        found = {}
+        for other in self.datasets():  # newest first
+            if other == ds:
+                continue
+            try:
+                m = self.meta(other)
+            except (KeyError, OSError, ValueError):
+                continue
+            if self.approved(other):
+                for key in (m.get('layouts') or {}).values():
+                    found.setdefault(key, set(m['consent']['hidden']))
+        return found
+
     def suggestions(self, ds):
-        """Per sheet: each column, whether we suggest hiding it from the model, why, and samples before and after."""
+        """Per sheet: each column, whether we suggest hiding it from the model, why, and samples before and after.
+        A sheet laid out like one the person already reviewed starts with their choices, not ours."""
         path = str(self.root / self.file_key(ds))
+        earlier = self.earlier_choices(ds)
         out = {}
-        for sheet in self.sheets(ds):
+        for sheet, frame in self.sheets(ds).items():
             rows = privacy.suggest(path, sheet)
+            before = earlier.get(self.layout_key(frame.columns))
             for r in rows:
+                if before is not None:
+                    r['mask'] = r['column'] in before
+                    r['reason'] = 'you hid it last time' if r['mask'] else 'you showed it last time'
+                    continue
                 if not r['mask'] and ID_HEADING.search(r['column']):
                     r['mask'], r['reason'] = True, 'identifier column heading'
-                    frame = privacy._frame(path, sheet)[[r['column']]]
-                    coded = privacy._code_frame(frame, {r['column']: True}, PseudonymMap())
+                    frame1 = privacy._frame(path, sheet)[[r['column']]]
+                    coded = privacy._code_frame(frame1, {r['column']: True}, PseudonymMap())
                     r['as_sent'] = coded[r['column']].head(3).astype(str).tolist()
                 r['reason'] = plain_reason(r['reason'])
             out[sheet] = rows
@@ -159,6 +187,7 @@ class Workspace:
             meta = self.meta(ds)
             meta['consent'] = {'policy': POLICY_VERSION, 'fingerprint': meta['fingerprint'], 'at': now(),
                                'hidden': sorted(c for c, v in columns.items() if v)}
+            meta['layouts'] = {sheet: self.layout_key(frame.columns) for sheet, frame in self.sheets(ds).items()}
             self.save_meta(ds, meta)
 
     def vault(self):
@@ -179,17 +208,21 @@ class Workspace:
             return masked
         return v
 
-    def model_frames(self, ds):
+    def model_frames(self, ds, preview=None):
         """What the model works on: hidden text columns as codes; hidden numeric columns as synthetic numbers
-        (same shape, made up, never equal to a real value), so its code runs but can't learn the real numbers."""
+        (same shape, made up, never equal to a real value), so its code runs but can't learn the real numbers.
+        preview=(hidden columns, scratch vault): the same view for choices not made yet; nothing is saved."""
         import hashlib as _h
         import random
         import pandas as pd
         path = self.root / self.file_key(ds)
-        hidden = set(self.meta(ds)['consent']['hidden'])
+        hidden = set(preview[0]) if preview else set(self.meta(ds)['consent']['hidden'])
         out, synthetic = {}, set()
         for sheet, real in self.sheets(ds).items():
-            frame = privacy.masked_frame(self.root, self.file_key(ds), path, sheet).copy()
+            if preview:
+                frame = privacy._code_frame(real, {str(c): str(c) in hidden for c in real.columns}, preview[1]).copy()
+            else:
+                frame = privacy.masked_frame(self.root, self.file_key(ds), path, sheet).copy()
             for c in real.columns:
                 if str(c) not in hidden:
                     continue
@@ -222,6 +255,26 @@ class Workspace:
                 synthetic.add(str(c))
             out[sheet] = frame
         return out, synthetic
+
+    def preview(self, ds, hidden, n=PREVIEW_ROWS):
+        """The first rows of each sheet as the model would get them if these columns were hidden: the same coding,
+        synthetic numbers and text checks as the real thing, on a scratch copy of the vault that is never saved.
+        changed[i] lists the columns whose cell in row i differs from the file."""
+        vault = self.vault()
+        vault.path = None
+        frames, synthetic = self.model_frames(ds, preview=(hidden, vault))
+        real = self.sheets(ds)
+        out = {}
+        for sheet, frame in frames.items():
+            rows, changed = [], []
+            for got, orig in zip(frame.head(n).itertuples(index=False), real[sheet].head(n).itertuples(index=False)):
+                vals = [self.mask_value(jsonable(v), vault) for v in got]
+                rows.append(vals)
+                changed.append([j for j, (a, b) in enumerate(zip(vals, orig))
+                                if str('' if a is None else a) != str('' if jsonable(b) is None else jsonable(b))])
+            out[sheet] = {'rows': rows, 'changed': changed,
+                          'synthetic': [str(c) for c in frame.columns if str(c) in synthetic]}
+        return out
 
     def describe(self, ds, sample=5):
         """What the model may see: sheets, columns, which are coded, row counts and a few masked rows."""
@@ -356,50 +409,129 @@ class Workspace:
 
 
 # ---------- the consent page ----------
+# The look of io's review sheet (the desktop app shown at the Pune event): dark grey, the file as a grid, hidden columns
+# in orange, and a Preview of exactly what leaves.
 PAGE = """<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
 <title>{title}</title><style>
-body{{font:15px/1.5 system-ui,sans-serif;max-width:980px;margin:32px auto;padding:0 20px;color:#1d1d1f;background:#fafaf8}}
-h1{{font-size:22px;margin:0 0 4px}} .muted{{color:#666}} table{{border-collapse:collapse;width:100%;margin:8px 0 24px;background:#fff}}
-th,td{{border-bottom:1px solid #e6e6e2;padding:6px 8px;text-align:left;vertical-align:top;font-size:14px}}
-th{{background:#f1f0ec;font-weight:600}} .box{{background:#fff;border:1px solid #e6e6e2;border-radius:10px;padding:14px 18px;margin:16px 0}}
-code{{background:#f1f0ec;padding:1px 4px;border-radius:4px}} .hide{{color:#a33}} button{{font:inherit;padding:9px 18px;border-radius:8px;border:1px solid #bbb;background:#fff;cursor:pointer}}
-button.go{{background:#1d6b4f;color:#fff;border-color:#1d6b4f}} .ok{{background:#e8f5ee;border-color:#b6dcc7}}
+:root{{--bg:#1a1d21;--panel:#22262b;--gut:#2a2e34;--line:#33383f;--ink:#e8e6e1;--dim:#8b9096;--hi:#e8b26a;--hibg:rgba(232,178,106,.13);--grn:#7fbf7f}}
+*{{box-sizing:border-box}} html,body{{height:100%}}
+body{{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 -apple-system,'Segoe UI',system-ui,sans-serif;display:flex;flex-direction:column}}
+button{{font:inherit;color:var(--ink);background:none;border:1px solid var(--line);border-radius:10px;padding:8px 16px;cursor:pointer}}
+button:hover{{border-color:var(--dim)}} button.go{{border-color:var(--hi);color:var(--hi)}} button:disabled{{opacity:.5;cursor:default}}
+.dim{{color:var(--dim)}} code{{background:var(--panel);padding:1px 5px;border-radius:4px;color:var(--hi)}}
+#top{{display:flex;align-items:center;gap:14px;padding:12px 18px;border-bottom:1px solid var(--line);flex-wrap:wrap}}
+#top .file{{font-weight:600}} #tabs{{display:flex;gap:6px;overflow-x:auto}}
+#tabs button{{padding:5px 12px;font-size:13px;white-space:nowrap}} #tabs button.on{{border-color:var(--hi);color:var(--hi)}}
+#mode{{font-size:12.5px;margin-left:auto}}
+#grid{{flex:1;overflow:auto}}
+table{{border-collapse:separate;border-spacing:0;font-size:13.5px}}
+th,td{{padding:6px 12px;border-bottom:1px solid var(--line);border-right:1px solid var(--line);text-align:left;white-space:nowrap;max-width:280px;overflow:hidden;text-overflow:ellipsis}}
+thead th{{position:sticky;background:var(--panel);z-index:3}}
+thead tr.letters th{{top:0;height:26px;padding:3px 12px;font-weight:400;font-size:11.5px;color:var(--dim);text-align:center;background:var(--gut)}}
+thead tr.names th{{top:26px;cursor:pointer;user-select:none;vertical-align:top}}
+thead tr.letters th.col{{cursor:pointer}}
+th .why{{display:block;font-weight:400;font-size:11px;color:var(--hi)}}
+th.rn,td.rn{{position:sticky;left:0;background:var(--gut);color:var(--dim);font-size:11.5px;text-align:right;padding:6px 8px;width:48px;min-width:48px;max-width:48px;z-index:2;box-shadow:1px 0 0 var(--line)}}
+thead th.rn{{z-index:4}}
+.hid{{background:var(--hibg)}} th.hid{{color:var(--hi);background:#3a3229}} thead tr.letters th.hid{{background:#3a3229;color:var(--hi)}}
+thead tr.names th:not(.rn):hover{{box-shadow:inset 0 -2px 0 var(--hi)}}
+td.tok{{background:var(--hibg);color:var(--hi)}}
+#bar{{display:flex;align-items:center;gap:10px;padding:12px 18px;border-top:1px solid var(--line)}}
+#bar .note{{font-size:12.5px;margin-right:auto;max-width:720px;line-height:1.45}}
+.card{{max-width:640px;margin:12vh auto;padding:0 24px}} .card h1{{font-size:22px;margin:0 0 6px;font-weight:600}}
+.card.ok h1{{color:var(--hi)}}
+#zone{{display:block;text-align:center;padding:56px 24px;border:2px dashed var(--line);border-radius:14px;cursor:pointer;margin-top:20px;background:var(--panel)}}
+#zone:hover,#zone.over{{border-color:var(--hi)}} #zone b{{color:var(--hi)}}
 </style></head><body>{body}</body></html>"""
 
+REVIEW_JS = r"""
+const D = JSON.parse(document.getElementById('data').textContent);
+const $ = s => document.querySelector(s);
+const esc = t => String(t ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const hidden = new Set(D.hidden);
+let tab = 0, preview = null;
+const letter = i => { let s = ''; i += 1; while (i) { const m = (i - 1) % 26; s = String.fromCharCode(65 + m) + s; i = (i - m - 1) / 26; } return s; };
+function render(){
+  const s = D.sheets[tab];
+  $('#tabs').innerHTML = D.sheets.length > 1 ? D.sheets.map((x, i) => `<button type=button class="${i === tab ? 'on' : ''}" data-i="${i}">${esc(x.name)}</button>`).join('') : '';
+  document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => { tab = +b.dataset.i; render(); });
+  const p = preview && preview[s.name];
+  $('#mode').innerHTML = p ? '<span style="color:var(--hi)">Preview: this is what the AI model sees</span>'
+                           : '<span class=dim>Click a column to hide it from the AI model, or to show it again</span>';
+  const cls = c => hidden.has(c) ? 'hid' : '';
+  let h = '<table><thead><tr class=letters><th class=rn></th>' + s.columns.map((c, i) => `<th class="col ${cls(c)}" data-c="${i}">${letter(i)}</th>`).join('') + '</tr>';
+  h += '<tr class=names><th class=rn></th>' + s.columns.map((c, i) => {
+    const why = hidden.has(c) ? (s.why[c] ? 'hidden: ' + s.why[c] : 'hidden: you chose this') : '';
+    return `<th class="${cls(c)}" data-c="${i}" title="${esc((why ? why + '. ' : '') + (hidden.has(c) ? 'Click to show this column to the AI model' : 'Click to hide this column from the AI model'))}">${esc(c)}${why && !p ? `<span class=why>${esc(why)}</span>` : ''}</th>`;
+  }).join('') + '</tr></thead><tbody>';
+  const rows = p ? p.rows : s.rows;
+  rows.forEach((row, ri) => {
+    const ch = p ? new Set(p.changed[ri]) : null;
+    h += `<tr><td class=rn>${ri + 1}</td>` + row.map((v, ci) => {
+      const k = p ? (ch.has(ci) ? 'tok' : '') : cls(s.columns[ci]);
+      return `<td class="${k}">${esc(String(v ?? '').slice(0, 120))}</td>`;
+    }).join('') + '</tr>';
+  });
+  $('#grid').innerHTML = h + '</tbody></table>';
+  if (!p) document.querySelectorAll('thead th[data-c]').forEach(el => el.onclick = () => {
+    const c = s.columns[+el.dataset.c];
+    hidden.has(c) ? hidden.delete(c) : hidden.add(c);
+    render();
+  });
+  const here = s.columns.filter(c => hidden.has(c)).length;
+  const shown = rows.length < s.total ? `Showing the first ${rows.length} of ${s.total} rows. ` : `${s.total} rows. `;
+  const syn = p && p.synthetic.length ? ` Hidden number columns (${p.synthetic.map(esc).join(', ')}) get made-up numbers of the same shape, so the model can write code but not learn them.` : '';
+  $('#note').innerHTML = esc(shown) + (p
+    ? 'Orange cells are codes the AI model gets instead of your values; you\'ll see your real values in Claude\'s answers.' + syn
+    : `<b>${here}</b> of ${s.columns.length} columns hidden on this sheet` + (hidden.size > here ? ` (${hidden.size} in the file; a column hidden on one sheet is hidden on every sheet that has it)` : '') + `. IO keeps your whole file; the AI model (an outside company) sees column names, the other columns, and codes such as <code>NAME_001</code> for the hidden ones.`);
+  $('#preview').style.display = p ? 'none' : '';
+  $('#back').style.display = p ? '' : 'none';
+}
+$('#preview').onclick = async () => {
+  const b = $('#preview'); b.disabled = true; b.textContent = 'Coding…';
+  try {
+    const r = await fetch(location.href, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({action: 'preview', hide: [...hidden]})});
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || 'Preview failed');
+    preview = j.sheets;
+  } catch (e) { alert(e.message); }
+  b.disabled = false; b.textContent = 'Preview'; render();
+};
+$('#back').onclick = () => { preview = null; render(); };
+$('#form').onsubmit = () => {
+  $('#hide').innerHTML = [...hidden].map(c => `<input type=hidden name=hide value="${esc(c)}">`).join('');
+};
+render();
+"""
 
-def consent_page(ws, ds, token, sugg):
+
+def consent_page(ws, ds, token, sugg, n=PREVIEW_ROWS):
+    """The file as a grid, like a spreadsheet. The suggested columns start hidden; a click on a column flips it."""
     meta = ws.meta(ds)
-    rows_html = []
-    for sheet, rows in sugg.items():
-        trs = ''.join(
-            f"<tr><td><label><input type=checkbox name='hide' value='{html.escape(r['column'], quote=True)}'"
-            f"{' checked' if r['mask'] else ''}> {html.escape(r['column'])}</label></td>"
-            f"<td class=muted>{html.escape(r['reason'])}</td>"
-            f"<td>{html.escape(', '.join(r['samples'][:2]))}</td>"
-            f"<td>{html.escape(', '.join(r['as_sent'][:2])) if r['mask'] else html.escape(', '.join(r['samples'][:2]))}</td></tr>"
-            for r in rows)
-        rows_html.append(f"<h3>Sheet: {html.escape(sheet)}</h3><table><tr><th>Hide from the AI model</th>"
-                         f"<th>Why we suggest it</th><th>In your file</th><th>What the AI model sees</th></tr>{trs}</table>")
-    body = f"""<h1>Review before sharing: {html.escape(meta['file'])}</h1>
-<p class=muted>You asked Claude to work with this file. Choose what the AI model may see.</p>
-<div class=box><b>Where your data goes</b><ul>
-<li><b>IO</b> keeps the whole file, so it can answer questions and build dashboards with the real values.</li>
-<li><b>The AI model</b> (an outside company) sees column names, the columns you leave unticked, and codes such as
-<code>NAME_001</code> in place of the ticked columns.</li>
-<li>You see the real values in Claude's answers. Codes are swapped back on your screen.</li></ul></div>
-<form method=post>{''.join(rows_html)}
-<p><button class=go name=action value=approve>Share with codes</button> &nbsp; <button name=action value=cancel>Cancel</button></p>
-</form>"""
+    sheets = []
+    for sheet, frame in ws.sheets(ds).items():
+        rows = sugg.get(sheet, [])
+        sheets.append({'name': sheet, 'columns': [str(c) for c in frame.columns], 'total': len(frame),
+                       'rows': [[jsonable(v) for v in r] for r in frame.head(n).itertuples(index=False)],
+                       'why': {r['column']: r['reason'].lower() for r in rows if r['mask']}})
+    hidden = sorted({r['column'] for rows in sugg.values() for r in rows if r['mask']})
+    data = json.dumps({'sheets': sheets, 'hidden': hidden}, ensure_ascii=False).replace('<', '\\u003c')
+    body = f"""<div id=top><span class=file>{html.escape(meta['file'])}</span><div id=tabs></div><span id=mode></span></div>
+<div id=grid></div>
+<form id=form method=post><div id=bar><span id=note class="note dim"></span><span id=hide></span>
+<button type=button id=preview>Preview</button><button type=button id=back style="display:none">Back</button>
+<button name=action value=cancel>Cancel</button><button class=go name=action value=approve>Share with codes</button></div></form>
+<script id=data type="application/json">{data}</script><script>{REVIEW_JS}</script>"""
     return PAGE.format(title='Review ' + html.escape(meta['file']), body=body)
 
 
 def drop_page():
-    body = """<h1>Add a spreadsheet for Claude</h1>
-<p class=muted>Excel (.xlsx, .xls) or CSV, up to 50 MB. Next you choose which columns the AI model may see.</p>
-<label id=zone class=box style="display:block;text-align:center;padding:48px;border:2px dashed #bbb;cursor:pointer">
-<b>Drop your file here</b><br><span class=muted>or click to choose one</span>
+    body = """<div class=card><h1>Add a spreadsheet for Claude</h1>
+<p class=dim>Excel (.xlsx, .xls) or CSV, up to 50 MB. Next you see it as a sheet and choose which columns the AI model
+may see.</p>
+<label id=zone><b>Drop your file here</b><br><span class=dim>or click to choose one</span>
 <input id=f type=file accept=".xlsx,.xls,.xlsm,.csv" style="display:none"></label>
-<p id=msg class=muted></p>
+<p id=msg class=dim></p></div>
 <script>
 const zone=document.getElementById('zone'), msg=document.getElementById('msg');
 async function send(file){
@@ -411,16 +543,16 @@ async function send(file){
   if(r.ok&&j.next){location.href=j.next}else{msg.textContent=j.error||'Upload failed. Try again.'}
 }
 document.getElementById('f').onchange=e=>send(e.target.files[0]);
-zone.ondragover=e=>{e.preventDefault();zone.style.borderColor='#1d6b4f'};
-zone.ondragleave=()=>zone.style.borderColor='#bbb';
-zone.ondrop=e=>{e.preventDefault();send(e.dataTransfer.files[0])};
+zone.ondragover=e=>{e.preventDefault();zone.classList.add('over')};
+zone.ondragleave=()=>zone.classList.remove('over');
+zone.ondrop=e=>{e.preventDefault();zone.classList.remove('over');send(e.dataTransfer.files[0])};
 </script>"""
     return PAGE.format(title='Add a file', body=body)
 
 
 def done_page(text):
-    return PAGE.format(title='IO', body=f"<div class='box ok'><h1>{html.escape(text)}</h1>"
-                                         "<p>You can close this tab and go back to Claude.</p></div>")
+    return PAGE.format(title='IO', body=f"<div class='card ok'><h1>{html.escape(text)}</h1>"
+                                         "<p class=dim>You can close this tab and go back to Claude.</p></div>")
 
 
 def handle_public(gw, h, path):
@@ -436,7 +568,15 @@ def handle_public(gw, h, path):
                 return send_html(h, 403, done_page('This link is not valid.'))
             if h.command == 'POST':
                 n = int(h.headers.get('Content-Length', '0') or 0)
-                form = parse_qs(h.rfile.read(n).decode())
+                if n > 1_000_000:
+                    return send_json(h, 413, {'error': 'Too large'})
+                raw = h.rfile.read(n).decode()
+                if h.headers.get('Content-Type', '').startswith('application/json'):  # Preview: nothing is saved
+                    body = json.loads(raw or '{}')
+                    cols = {r['column'] for rows in ws.suggestions(parts[2]).values() for r in rows}
+                    hide = [c for c in body.get('hide', []) if c in cols]
+                    return send_json(h, 200, {'sheets': ws.preview(parts[2], hide)})
+                form = parse_qs(raw)
                 if (form.get('action') or [''])[0] != 'approve':
                     return send_html(h, 200, done_page('Nothing was shared.'))
                 hide = set(form.get('hide', []))

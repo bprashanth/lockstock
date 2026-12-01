@@ -12,14 +12,16 @@ import ioservice
 TOOLS = [
     {'name': 'io_add_file',
      'description': 'Get a private link where the person adds a spreadsheet (xlsx, xls, csv) to IO and chooses which '
-                    'columns to hide from you. Use it whenever they want to work with a file, including one attached '
+                    'columns to hide from you. Call io_files first: if the file they mean is there and shared, use it '
+                    'and skip this. Otherwise use it whenever they want to work with a file, including one attached '
                     'in this chat (you cannot open attachments). Give them the link code exactly as written (it shows '
                     'as a real link on their screen) and ask them to say "done" when they have shared it. Then call '
                     'io_files.',
      'inputSchema': {'type': 'object', 'properties': {}}},
     {'name': 'io_files',
      'description': 'The files this person has added to IO, newest first, with dataset ids and whether they have '
-                    'finished choosing what to share. Then call io_read with the dataset id.',
+                    'finished choosing what to share. Call it before asking them for a file: they may have added it '
+                    'already. Then call io_read with the dataset id.',
      'inputSchema': {'type': 'object', 'properties': {}}},
     {'name': 'io_read',
      'description': 'Sheets, tables, columns (with counts of numbers, text and blanks) and sample rows of a shared '

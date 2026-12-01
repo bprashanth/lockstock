@@ -16,7 +16,7 @@ itself). The file points Desktop at IO:
 - **IO's tools** are a hosted MCP on IO, so nothing else is installed on the laptop.
 
 People don't attach spreadsheets in Claude. Claude gives them a private link; they drop the file on that page,
-tick what to hide, and come back. IO keeps the file; the model only ever sees codes in the hidden columns.
+see it as a sheet, click the columns to hide, and come back. IO keeps the file; the model only ever sees codes in the hidden columns.
 
 ## For participants (Mac and Windows)
 
@@ -32,8 +32,10 @@ holds your key.
 4. **Click Continue** on "Claude is set up to run through a custom inference gateway… No Claude.ai account
    needed."
 5. **Ask about your data**, e.g. "I have our 2025 applicants spreadsheet. Which cities have the most applicants?"
-   Claude gives you a link. Open it, **drop your file in**, tick the columns to hide (we suggest some), click
-   **Share with codes**, go back to Claude and say **done**.
+   Claude gives you a link. Open it and **drop your file in**. You see it as a sheet; the columns we suggest
+   hiding are orange. Click a column to hide or show it, click **Preview** to see exactly what the AI model gets,
+   then **Share with codes**, go back to Claude and say **done**. Next month's file with the same columns starts
+   with the choices you made this time.
 
 You'll see real names in Claude's answers. The AI model saw codes such as `NAME_001`; IO swaps them back on your
 screen. Ask for a dashboard and Claude publishes it as a private IO link that opens in a browser, even with Claude
@@ -81,14 +83,16 @@ On the day: watch `~/lockstock-data/<person>/gateway.jsonl` (calls) and `usage.j
 
 ## Known rough edges
 
-- **Desktop may warn about the Cloudflare token.** Its config checker flags a header named like a secret
-  (`CF-Access-Client-Secret`) and suggests a helper script instead. On Linux, with the file placed in the library,
-  nothing was shown and it worked. What the Import button shows on a Mac or PC isn't seen yet.
+- **Desktop warns about the Cloudflare token.** On import it says the header `cf-access-client-secret` "looks
+  like a credential" and suggests a helper script. It is only a warning: on the owner's laptop the import went
+  through and everything worked. Tell people to expect it. A helper script would not make the file safer (the IO
+  key and the MCP link are secrets too) and would need a script installed on each laptop.
 - **Links don't expire.** Drop, dashboard and export links work until rotated. That's fine for test data, not
   for real data.
 - **A sheet's layout can leak into codes.** A second table stacked under the first, shifted a column, put class
   labels ("5A") in the hidden name column, so the model saw classes as codes too. The answers stay right because
-  codes are consistent, and people see real values. The header row itself is fixed.
+  codes are consistent, and people see real values. The header row itself is fixed. The review page's Preview now
+  shows this before sharing (the Class column comes up orange though it isn't hidden; shot 109).
 
 - **Developer mode** is the only way into the setup window without IT tools. Anthropic warns "Only enable this if
   you know what you're doing". Say so to people, and tell them they can turn it off afterwards (Developer → Open

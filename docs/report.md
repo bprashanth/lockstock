@@ -306,11 +306,22 @@ This session used about **$1.08** of idli-remote for ~38 Sonnet 5.5 turns, mostl
 cache-read, 167k cache-written, 40k output. The gateway records usage per person (`usage.jsonl`) and returns 402
 when the budget is spent. Haiku 5.5 is about 20 times cheaper, and Desktop already uses it for chat titles.
 
+## The review page (12-01 evening)
+
+The page where the person chooses what to hide now looks like io's review sheet, the one shown at the Pune event:
+the file as a dark grid with column letters and row numbers, one tab per sheet, the suggested columns in orange
+with the reason under the heading. A click on a column hides or shows it. **Preview** shows the first 100 rows
+exactly as the model would get them: the same code path as the real thing (codes, made-up numbers for hidden
+number columns, the text check on the other columns), on a scratch copy of the vault that is never saved (test 19).
+A sheet laid out like one the person already reviewed (the same column names, io's `header_key`) starts with their
+earlier choices instead of our suggestions (test 20). The same file again was already the same dataset: its id is a
+hash of its bytes, so it keeps its approval and its codes. Shots 106–112.
+
 ## Not verified (needs a person or another machine)
 
-- Mac and Windows, including the click-through Import configuration (the file dialog can't hand over files on this
-  headless machine; the imported file itself was proven by placing it where the import puts it), and Install as
-  app there with gateway mode.
+- Mac and Windows following events.md word for word, and Install as app there with gateway mode. The owner did
+  import a file on their laptop through the Cloudflare address (12-01): Desktop warned that
+  `cf-access-client-secret` "looks like a credential", the import went through, and the flow worked.
 - Sarvam: the format bridge, auth and model quality.
 - Installing a mini on a phone, and opening it over a real hostname (it needs `https://`, as `privacy.idli.cc`
   already has through the tunnel).

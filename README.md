@@ -16,8 +16,9 @@ You need your own `io-<your name>.json` from the organisers. It holds your key, 
 2. **Help → Troubleshooting → Enable Developer Mode… → Enable.** (On Windows the menus are under ☰, top left.)
 3. **Developer → Configure Third-Party Inference… → Default ▾ (top right) → Import configuration…**, choose your
    file, then **Apply Changes → Relaunch → Continue**.
-4. Ask Claude about your spreadsheet. Open the link it gives you, drop the file in, tick what to hide, click
-   **Share with codes**, and say **done** in Claude.
+4. Ask Claude about your spreadsheet. Open the link it gives you and drop the file in. It opens as a sheet with
+   the columns we suggest hiding in orange: click a column to hide or show it, **Preview** to see what the AI
+   model gets, then **Share with codes**, and say **done** in Claude.
 
 Organiser steps and what is and isn't tested yet: [docs/events.md](docs/events.md).
 
