@@ -1,11 +1,54 @@
 # lockstock
 
-A proof of concept: stock Claude Desktop, with no Claude account, using IO as its model gateway, privacy layer and
-app host. Read [docs/report.md](docs/report.md) first.
+Stock Claude Desktop, with no Claude account, using IO as its model gateway, privacy layer and app host. People
+ask questions about their spreadsheets and get dashboards; the AI model sees codes in place of the private values.
 
-- `gateway/`: the IO gateway (Anthropic-compatible, IO keys, budgets, masking through io's proxy) and the IO
-  service (files, consent page, coded queries, minis, exports). Needs `../io` checked out beside this repo.
-  Start: `RAW=1 gateway/ctl.sh start` (RAW keeps pre-masking captures; synthetic data only).
-- `mcp/io_mcp.py`: the MCP server that runs on the person's computer.
-- `desktop/`: the managed config for Claude Desktop, the key helper, and a headless test harness.
-- `tests/`: `../io/desktop/.venv/bin/python -m unittest tests/test_gateway.py`, and `audit_wire.py`.
+- **Why and what we learnt:** [narrative/2026-12-01-stock-desktop-opening.md](narrative/2026-12-01-stock-desktop-opening.md)
+- **Full findings, with screenshots:** [docs/report.md](docs/report.md)
+- **Installing at an event (the authority):** [docs/events.md](docs/events.md)
+- **What happened when:** [chronology/](chronology/)
+
+## Quickstart (Mac and Windows)
+
+You need your own `io-<your name>.json` from the organisers. It holds your key, so keep it to yourself.
+
+1. Install Claude from [claude.com/download](https://claude.com/download), open it, and don't sign in.
+2. **Help → Troubleshooting → Enable Developer Mode… → Enable.** (On Windows the menus are under ☰, top left.)
+3. **Developer → Configure Third-Party Inference… → Default ▾ (top right) → Import configuration…**, choose your
+   file, then **Apply Changes → Relaunch → Continue**.
+4. Ask Claude about your spreadsheet. Open the link it gives you, drop the file in, tick what to hide, click
+   **Share with codes**, and say **done** in Claude.
+
+Organiser steps and what is and isn't tested yet: [docs/events.md](docs/events.md).
+
+## Running IO (organisers and developers)
+
+Needs `../io` checked out beside this repo (its `desktop/.venv` has the Python packages).
+
+```
+LOCKSTOCK_PUBLIC_URL=https://<io hostname> gateway/ctl.sh start      # or restart / stop
+../io/desktop/.venv/bin/python -I gateway/gateway.py event-config NAME --budget-usd 3 --out io-NAME.json
+```
+
+- Upstream: idli-remote, key in `~/.config/idlisseus/openrouter.json`. To answer Desktop's Claude names with
+  another model: `LOCKSTOCK_ROUTES='{"anthropic/claude-sonnet-5.5": "deepseek/deepseek-v4.1-flash"}'`.
+- State per person (not in Git): `~/lockstock-data/<person>/` holds the workspace (files, vault, minis,
+  exports), `gateway.jsonl` and `usage.jsonl`. Keys are in `~/.config/lockstock/keys.json`, stored hashed.
+- `RAW=1 gateway/ctl.sh start` also keeps pre-masking captures. Use it only with synthetic data.
+
+## Layout
+
+- `gateway/gateway.py`: the gateway. It speaks Anthropic's API, checks IO keys and budgets, routes models, and
+  masks through io's proxy. Also the `event-config` and `issue-key` commands.
+- `gateway/ioservice.py`: the IO service. Files, the drop and review pages, coded queries, minis and Excel exports.
+- `gateway/hosted_mcp.py`: IO's tools for Claude, hosted on IO (what event laptops use).
+- `mcp/io_mcp.py`: the same tools as a local MCP that reads attached files. It needs Python on the computer, so
+  it's for IT-managed installs and development.
+- `desktop/`: the IT-managed config (`managed-settings.json`) and its key helper.
+- `tests/`:
+  - `test_gateway.py`: run with `../io/desktop/.venv/bin/python -m unittest tests/test_gateway.py`. It uses a fake
+    model and a fake scanner, so it needs no internet.
+  - `audit_wire.py`: checks private values against what left the gateway.
+  - `fixtures/`: synthetic data.
+  - `desktop/`: the headless Desktop harness and `drop_and_share.py`.
+- `docs/`, `narrative/`, `chronology/`: as in io and silo.

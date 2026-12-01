@@ -105,6 +105,27 @@ class Workspace:
                                                  'token': secrets.token_urlsafe(18), 'consent': None})
         return ds
 
+    def datasets(self):
+        """Newest first."""
+        found = []
+        for m in (self.root / 'datasets').glob('*/meta.json'):
+            try:
+                found.append((json.loads(m.read_text()).get('added', ''), m.parent.name))
+            except (OSError, ValueError):
+                continue
+        return [ds for _, ds in sorted(found, reverse=True)]
+
+    def drop_token(self):
+        """The secret in this person's file-drop link (one per person, kept)."""
+        f = self.root / 'drop.json'
+        with self.lock:
+            try:
+                return json.loads(f.read_text())['token']
+            except (OSError, ValueError, KeyError):
+                t = secrets.token_urlsafe(18)
+                privacy._write(f, {'token': t})
+                return t
+
     def approved(self, ds):
         c = self.meta(ds).get('consent')
         return bool(c and c.get('policy') == POLICY_VERSION and c.get('fingerprint') == self.meta(ds)['fingerprint'])
@@ -371,6 +392,31 @@ def consent_page(ws, ds, token, sugg):
     return PAGE.format(title='Review ' + html.escape(meta['file']), body=body)
 
 
+def drop_page():
+    body = """<h1>Add a spreadsheet for Claude</h1>
+<p class=muted>Excel (.xlsx, .xls) or CSV, up to 50 MB. Next you choose which columns the AI model may see.</p>
+<label id=zone class=box style="display:block;text-align:center;padding:48px;border:2px dashed #bbb;cursor:pointer">
+<b>Drop your file here</b><br><span class=muted>or click to choose one</span>
+<input id=f type=file accept=".xlsx,.xls,.xlsm,.csv" style="display:none"></label>
+<p id=msg class=muted></p>
+<script>
+const zone=document.getElementById('zone'), msg=document.getElementById('msg');
+async function send(file){
+  if(!file) return;
+  if(file.size>50*1024*1024){msg.textContent='That file is larger than 50 MB.';return}
+  msg.textContent='Uploading '+file.name+'...';
+  const r=await fetch(location.href,{method:'POST',headers:{'X-IO-Filename':encodeURIComponent(file.name)},body:file});
+  const j=await r.json().catch(()=>({}));
+  if(r.ok&&j.next){location.href=j.next}else{msg.textContent=j.error||'Upload failed. Try again.'}
+}
+document.getElementById('f').onchange=e=>send(e.target.files[0]);
+zone.ondragover=e=>{e.preventDefault();zone.style.borderColor='#1d6b4f'};
+zone.ondragleave=()=>zone.style.borderColor='#bbb';
+zone.ondrop=e=>{e.preventDefault();send(e.dataTransfer.files[0])};
+</script>"""
+    return PAGE.format(title='Add a file', body=body)
+
+
 def done_page(text):
     return PAGE.format(title='IO', body=f"<div class='box ok'><h1>{html.escape(text)}</h1>"
                                          "<p>You can close this tab and go back to Claude.</p></div>")
@@ -395,10 +441,24 @@ def handle_public(gw, h, path):
                 hide = set(form.get('hide', []))
                 cols = {r['column']: (r['column'] in hide) for rows in ws.suggestions(parts[2]).values() for r in rows}
                 ws.approve(parts[2], cols)
-                return send_html(h, 200, done_page('Shared with codes. Claude can continue.'))
+                return send_html(h, 200, done_page('Shared with codes. Go back to Claude and say "done".'))
             if ws.approved(parts[2]):
                 return send_html(h, 200, done_page('Already approved.'))
             return send_html(h, 200, consent_page(ws, parts[2], t, ws.suggestions(parts[2])))
+        if parts[0] == 'drop' and len(parts) == 2:  # /drop/<user>?t=...: the person adds a file in their browser
+            ws = gw.workspace(parts[1])
+            if not secrets.compare_digest(t, ws.drop_token()):
+                return send_html(h, 403, done_page('This link is not valid.'))
+            if h.command == 'POST':
+                n = int(h.headers.get('Content-Length', '0') or 0)
+                if not 0 < n <= 50 * 1024 * 1024:
+                    return send_json(h, 413, {'error': 'The file is empty or larger than 50 MB.'})
+                name = unquote(h.headers.get('X-IO-Filename', 'file.xlsx'))
+                if not re.search(r'\.(xlsx|xlsm|xls|csv)$', name, re.I):
+                    return send_json(h, 415, {'error': 'Please add an Excel or CSV file.'})
+                ds = ws.add(name, h.rfile.read(n))
+                return send_json(h, 200, {'next': f"/consent/{parts[1]}/{ds}?t={ws.meta(ds)['token']}"})
+            return send_html(h, 200, drop_page())
         if parts[0] == 'm' and len(parts) >= 3:  # /m/<user>/<slug>/[data/<dataset>.json]?t=...
             ws = gw.workspace(parts[1])
             cookie = re.search(r'(?:^|;\s*)io_mini=([\w-]+)', h.headers.get('Cookie', ''))
@@ -498,49 +558,61 @@ def send_json(h, status, obj, ctype='application/json'):
 
 
 def handle_api(gw, h, user, path, base_url):
-    """/io/* calls from the person's MCP, authenticated with their IO key by the gateway."""
-    ws = gw.workspace(user)
+    """/io/* calls from the person's local MCP, authenticated with their IO key by the gateway."""
     n = int(h.headers.get('Content-Length', '0') or 0)
     raw = h.rfile.read(n) if n else b''
     parts = path.strip('/').split('/')[1:]
+    code, obj = api(gw, user, h.command, parts, raw, base_url, filename=h.headers.get('X-IO-Filename', 'file.xlsx'))
+    return send_json(h, code, obj)
+
+
+def api(gw, user, method, parts, raw, base_url, filename='file.xlsx'):
+    """The IO calls behind both MCPs (local and hosted). Returns (status, object). Keys starting with _ hold real
+    secret links and are for the person's computer only."""
+    ws = gw.workspace(user)
     try:
-        if parts == ['datasets'] and h.command == 'POST':
-            name = h.headers.get('X-IO-Filename', 'file.xlsx')
-            ds = ws.add(name, raw)
-            return send_json(h, 200, status(ws, ds, user, base_url))
-        if len(parts) == 2 and parts[0] == 'datasets' and h.command == 'GET':
-            return send_json(h, 200, status(ws, parts[1], user, base_url))
+        if parts == ['datasets'] and method == 'POST':
+            return 200, status(ws, ws.add(filename, raw), user, base_url)
+        if parts == ['datasets'] and method == 'GET':
+            return 200, {'datasets': [{k: v for k, v in status(ws, ds, user, base_url).items()
+                                       if k in ('dataset', 'file', 'approved', 'review_link', '_url')}
+                                      for ds in ws.datasets()]}
+        if len(parts) == 2 and parts[0] == 'datasets' and method == 'GET':
+            return 200, status(ws, parts[1], user, base_url)
         body = json.loads(raw or b'{}')
         if len(parts) == 3 and parts[0] == 'datasets' and parts[2] == 'query':
             if not ws.approved(parts[1]):
-                return send_json(h, 403, status(ws, parts[1], user, base_url))
-            return send_json(h, 200, ws.query(parts[1], str(body.get('sql', ''))))
+                return 403, status(ws, parts[1], user, base_url)
+            return 200, ws.query(parts[1], str(body.get('sql', '')))
         if parts == ['minis']:
             slug, v, token = ws.publish(str(body.get('title', 'Mini')), str(body.get('html', '')), body.get('datasets') or [])
             url = f'{base_url}/m/{user}/{slug}/?t={token}'
-            return send_json(h, 200, {'link': ws.link_code(url), '_url': url, 'version': v,
-                                      'note': 'Give the person the link code exactly as written; they see the real '
-                                              'link. Same title next time means a new version at the same link.'})
+            return 200, {'link': ws.link_code(url), '_url': url, 'version': v,
+                         'note': 'Give the person the link code exactly as written; they see the real '
+                                 'link. Same title next time means a new version at the same link.'}
         if parts == ['exports']:
             ds = str(body.get('dataset', ''))
             if not ws.approved(ds):
-                return send_json(h, 403, status(ws, ds, user, base_url))
+                return 403, status(ws, ds, user, base_url)
             token, name, nrows = ws.export(ds, str(body.get('sql', '')), str(body.get('title', 'Export')))
             url = f'{base_url}/x/{user}/{token}/{quote(name)}'
-            return send_json(h, 200, {'link': ws.link_code(url), '_url': url, 'rows': nrows,
-                                      'note': 'Give the person the link code exactly as written; they see the real link.'})
+            return 200, {'link': ws.link_code(url), '_url': url, 'rows': nrows,
+                         'note': 'Give the person the link code exactly as written; they see the real link.'}
+        if parts == ['drop']:
+            url = f'{base_url}/drop/{user}?t={ws.drop_token()}'
+            return 200, {'link': ws.link_code(url), '_url': url}
     except PermissionError as e:
-        return send_json(h, 403, {'error': str(e)})
+        return 403, {'error': str(e)}
     except KeyError:
-        return send_json(h, 404, {'error': 'Unknown dataset'})
+        return 404, {'error': 'Unknown dataset'}
     except Exception as e:  # SQL errors are shown to the model coded, like everything else
         msg = str(e).split('\n')[0][:300]
         try:
             msg = ws.mask_value(msg, ws.vault())
         except Exception:
             msg = 'Query failed'
-        return send_json(h, 400, {'error': type(e).__name__ + ': ' + msg})
-    return send_json(h, 404, {'error': 'Unknown call'})
+        return 400, {'error': type(e).__name__ + ': ' + msg}
+    return 404, {'error': 'Unknown call'}
 
 
 def status(ws, ds, user, base_url):

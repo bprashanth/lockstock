@@ -347,6 +347,50 @@ class GatewayTest(unittest.TestCase):
         self.assertNotIn('t=', res)
         self.assertNotIn('Farida', res)
 
+    def test_16_event_config_hosted_mcp_and_drop_page(self):
+        cfg_file = self.tmp / 'bob.json'
+        subprocess.run([PY, '-I', str(ROOT / 'gateway' / 'gateway.py'), 'event-config', 'bob', '--out', str(cfg_file)],
+                       env=self.env, check=True, capture_output=True)
+        cfg = json.loads(cfg_file.read_text())
+        self.assertEqual(cfg['inferenceProvider'], 'gateway')
+        self.assertTrue(all('/claude-' in m for m in cfg['inferenceModels']))
+        key, mcp_url = cfg['inferenceGatewayApiKey'], cfg['managedMcpServers'][0]['url']
+        mcp_path = mcp_url.split(str(self.port), 1)[1]
+        self.assertEqual(self.req('POST', '/mcp/wrong-secret', {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'})[0], 401)
+        rpc = lambda i, m, p=None: json.loads(self.req('POST', mcp_path, {'jsonrpc': '2.0', 'id': i, 'method': m,
+                                                                           'params': p or {}})[2])
+        self.assertEqual(rpc(1, 'initialize')['result']['serverInfo']['name'], 'io')
+        self.assertEqual(self.req('POST', mcp_path, {'jsonrpc': '2.0', 'method': 'notifications/initialized'})[0], 202)
+        names = {t['name'] for t in rpc(2, 'tools/list')['result']['tools']}
+        self.assertEqual(names, {'io_add_file', 'io_files', 'io_read', 'io_execute', 'io_publish', 'io_export'})
+        tool = lambda i, n, a=None: json.loads(rpc(i, 'tools/call', {'name': n, 'arguments': a or {}})['result']['content'][0]['text'])
+        add = tool(3, 'io_add_file')
+        self.assertTrue(add['link'].startswith('LINK_'))
+        self.assertNotIn('t=', json.dumps(add))
+        # the person, in their browser: the real drop link (from the vault), a file, then the review page
+        drop = next(p for p in (self.tmp / 'data' / 'bob' / 'workspace').glob('drop.json'))
+        t = json.loads(drop.read_text())['token']
+        self.assertEqual(self.req('GET', '/drop/bob?t=nope')[0], 403)
+        st, _, page = self.req('GET', f'/drop/bob?t={t}')
+        self.assertEqual(st, 200)
+        self.assertIn(b'Drop your file here', page)
+        csv = 'Name,Village,Score\nFarida Contractor,Kasewadi,7\nRavi Shinde,Bhor,9\n'.encode()
+        st, _, out = self.req('POST', f'/drop/bob?t={t}', raw=csv, headers={'X-IO-Filename': 'scores.csv'})
+        nxt = json.loads(out)['next']
+        files = tool(4, 'io_files')['datasets']
+        self.assertEqual((files[0]['file'], files[0]['approved']), ('scores.csv', False))
+        st, _, _ = self.req('POST', nxt, raw=b'action=approve&hide=Name&hide=Village',
+                            headers={'Content-Type': 'application/x-www-form-urlencoded'})
+        ds = tool(5, 'io_files')['datasets'][0]['dataset']
+        table = tool(6, 'io_read', {'dataset': ds})['sheets'][0]['table']
+        rows = tool(7, 'io_execute', {'dataset': ds, 'sql': f'SELECT * FROM "{table}" ORDER BY "Score"'})
+        text = json.dumps(rows)
+        self.assertNotIn('Farida', text)
+        self.assertNotIn('Kasewadi', text)
+        self.assertIn('NAME_', text)
+        # the inference side accepts the same person's key
+        self.assertEqual(self.req('GET', '/v1/models', key=key)[0], 200)
+
 
 
 

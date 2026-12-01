@@ -27,6 +27,7 @@ sys.path.insert(0, str(IO_DESKTOP))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lib import ccproxy  # noqa: E402
 import ioservice  # noqa: E402
+import hosted_mcp  # noqa: E402
 
 CONFIG = Path(os.environ.get('LOCKSTOCK_CONFIG', Path.home() / '.config' / 'lockstock'))
 DATA = Path(os.environ.get('LOCKSTOCK_DATA', Path.home() / 'lockstock-data'))
@@ -39,8 +40,8 @@ WITHHELD_TOOLS = {'mcp__cowork__screenshot_artifact', 'mcp__cowork__screenshot_f
 IMAGE_NOTE = '[An image was withheld by IO privacy: pictures can hold private values that codes cannot cover.]'
 
 
-UPLOAD_NOTE = ('[Withheld by IO privacy: attached files are opened only through io_open, which asks the person '
-               'what to share. Call io_open with this file path.]')
+UPLOAD_NOTE = ('[Withheld by IO privacy: attached files are opened only through IO, which asks the person what to '
+               'share. Call io_add_file and give the person its link (or, if offered, io_open with this path).]')
 READ_TOOLS = {'Read', 'Grep', 'NotebookRead'}
 
 
@@ -154,11 +155,18 @@ class Keys:
         return self.load().get(digest(key)) if key else None
 
     def issue(self, user, mode='protect', budget_usd=5.0):
+        """Returns (IO key, MCP secret). The MCP secret goes in the hosted MCP's URL; both are stored hashed."""
         key = 'io-' + secrets.token_urlsafe(24)
+        mcp = secrets.token_urlsafe(24)
         keys = self.load()
-        keys[digest(key)] = {'user': user, 'mode': mode, 'budget_usd': budget_usd, 'issued': now()}
+        keys[digest(key)] = {'user': user, 'mode': mode, 'budget_usd': budget_usd, 'issued': now(),
+                             'mcp': digest(mcp)}
         write_private(self.path, json.dumps(keys, indent=1))
-        return key
+        return key, mcp
+
+    def by_mcp(self, secret):
+        d = digest(secret) if secret else None
+        return next((v for v in self.load().values() if d and secrets.compare_digest(v.get('mcp', ''), d)), None)
 
 
 class Usage:
@@ -274,7 +282,15 @@ class Gateway:
                  'ua': h.headers.get('User-Agent', '')[:80], 'beta': h.headers.get('anthropic-beta', '')}
         if path == '/health':
             return self.send(h, 200, {'ok': True})
-        if path.split('/')[1:2] and path.split('/')[1] in ('consent', 'm', 'x'):
+        if path.startswith('/mcp/') and path.count('/') == 2:  # the hosted MCP; the secret in the URL is the credential
+            who = self.keys.by_mcp(path.split('/')[2])
+            if not who:
+                self.log(None, {**entry, 'path': '/mcp', 'status': 401})
+                return self.send(h, 401, {'error': 'Unknown MCP link'})
+            (DATA / who['user'] / 'workspace').mkdir(parents=True, exist_ok=True, mode=0o700)
+            hosted_mcp.handle(self, h, who['user'], PUBLIC_URL)
+            return self.log(who['user'], {**entry, 'path': '/mcp', 'status': 'mcp'})
+        if path.split('/')[1:2] and path.split('/')[1] in ('consent', 'm', 'x', 'drop'):
             if ioservice.handle_public(self, h, path):
                 return self.log(None, {**entry, 'path': '/' + path.split('/')[1], 'status': 'public'})
         auth = h.headers.get('Authorization', '')
@@ -376,6 +392,25 @@ class Gateway:
         return Handler
 
 
+def event_config(key, mcp):
+    """Everything stock Claude Desktop needs, as one file the person imports (Developer > Configure Third-Party
+    Inference > Import configuration). No admin rights, no terminal, nothing else installed."""
+    return {
+        'inferenceProvider': 'gateway',
+        'inferenceGatewayBaseUrl': PUBLIC_URL,
+        'inferenceGatewayApiKey': key,
+        'inferenceGatewayAuthScheme': 'bearer',
+        'inferenceModels': [m['id'] for m in MODELS if '/claude-' in m['id']],  # Desktop lists only Claude names
+        'managedMcpServers': [{'name': 'io', 'transport': 'http', 'url': f'{PUBLIC_URL}/mcp/{mcp}',
+                               'toolTimeoutSec': 600,
+                               'toolPolicy': {'io_add_file': 'allow', 'io_files': 'allow', 'io_read': 'allow',
+                                              'io_execute': 'allow', 'io_publish': 'ask', 'io_export': 'allow'}}],
+        'disabledBuiltinTools': ['Bash'],
+        'isClaudeCodeForDesktopEnabled': False,
+        'disableNonessentialTelemetry': True,
+    }
+
+
 def main():
     p = argparse.ArgumentParser()
     sub = p.add_subparsers(dest='cmd')
@@ -387,9 +422,18 @@ def main():
     k.add_argument('user')
     k.add_argument('--budget-usd', type=float, default=5.0)
     k.add_argument('--out', help='write the key to this file (0600) instead of printing it')
+    e = sub.add_parser('event-config', help="one person's Claude Desktop config file, to import in the app")
+    e.add_argument('user')
+    e.add_argument('--budget-usd', type=float, default=5.0)
+    e.add_argument('--out', required=True)
     a = p.parse_args()
+    if a.cmd == 'event-config':
+        key, mcp = Keys().issue(a.user, budget_usd=a.budget_usd)
+        write_private(Path(a.out), json.dumps(event_config(key, mcp), indent=2))
+        print('config for', a.user, 'written to', a.out, '(it holds their key: hand it only to them)')
+        return
     if a.cmd == 'issue-key':
-        key = Keys().issue(a.user, budget_usd=a.budget_usd)
+        key, _ = Keys().issue(a.user, budget_usd=a.budget_usd)
         if a.out:
             write_private(Path(a.out), key)
             print('key written to', a.out)

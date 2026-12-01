@@ -6,12 +6,7 @@
   "inferenceCredentialHelper": "/home/beeps/src/github.com/bprashanth/lockstock/desktop/io-key-helper",
   "inferenceModels": [
     "anthropic/claude-sonnet-5.5",
-    "anthropic/claude-haiku-5.5",
-    {
-      "name": "deepseek/deepseek-v4.1-flash",
-      "behavesAs": "claude-haiku-5-5",
-      "labelOverride": "DeepSeek V4.1 Flash (open weights)"
-    }
+    "anthropic/claude-haiku-5.5"
   ],
   "disableNonessentialTelemetry": true,
   "disableEssentialTelemetry": true,

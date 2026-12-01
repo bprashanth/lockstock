@@ -1,5 +1,8 @@
 # Stock Claude Desktop with IO behind it: what works (POC, 2026-11-30 to 12-01)
 
+*Updated 2026-12-01 morning: an install path for events, open-weights models, and two fixes. See "Changes on
+12-01" at the end of the summary.*
+
 The question from [.prompts/v0_claude_desktop.md](../.prompts/v0_claude_desktop.md): can an NGO person use stock
 Claude Desktop, with no Claude account, while IO decides what the model may see?
 
@@ -15,6 +18,17 @@ out. The audit ran over 130 values from the two test files; the method is under 
 
 Everything ran on synthetic data. Screenshots are in [shots/](shots/).
 
+Changes on 12-01:
+- **Events need only Desktop and one file.** The person imports a config file through Desktop's own setup window.
+  IO's tools now run on IO as a hosted MCP, so the laptop needs no Python. Files go in through a private drop
+  page in the browser. The whole path was run on a fresh Desktop with a 200-row file: correct answer, and 0 of 600
+  private values left the gateway. Steps and gaps are in [events.md](events.md), the authority for installing at
+  events.
+- **Any model can answer.** Desktop's menu only lists Claude names, but the gateway decides which model serves
+  each name. DeepSeek V4.1 Flash answered a full file question correctly in Desktop. See "Other models" below.
+- **Two fixes.** Open-weights reasoning came back unmasked (fixed in the gateway). io's fuzzy matching took
+  minutes once a vault held a few hundred values (fixed in io, same results, ~10× faster).
+
 ## How it fits together
 
 ```
@@ -23,12 +37,15 @@ Person's computer                                   IO (the DGX for this POC)   
 │ Stock Claude Desktop (3P)    │  /v1/messages      │ IO gateway  gateway/gateway.py│  codes    idli-remote
 │  chat, local agent, tools ───┼───────────────────▶│  IO key check, budget, notes  ├────────▶ (Claude models)
 │                              │◀── real values ────│  io masking proxy (ccproxy)   │◀────────
-│ IO MCP  mcp/io_mcp.py (stdio)│  /io/* + IO key    │ IO service  gateway/ioservice │
-│  reads the attached file ────┼───────────────────▶│  files, vault, consent page,  │
-│  opens the review page       │                    │  DuckDB, minis, exports       │
+│ IO tools: hosted MCP ────────┼── /mcp/<secret> ──▶│ IO service  gateway/ioservice │
+│  (or local mcp/io_mcp.py)    │                    │  files, vault, drop + review  │
+│                              │                    │  pages, DuckDB, minis, exports│
 └──────────────────────────────┘                    └──────────────────────────────┘
-        browser ◀──── consent page, minis, exports (secret links) ────┘
+        browser ◀──── drop page, review page, minis, exports (secret links) ────┘
 ```
+
+The first runs used a local MCP (`mcp/io_mcp.py`), which reads the attached file and needs Python on the computer.
+For events, the same tools run on IO (`gateway/hosted_mcp.py`) and the person drops the file on IO's page.
 
 - **Desktop config** is one root-owned file, [desktop/managed-settings.json](../desktop/managed-settings.json),
   installed at `/etc/claude-desktop/managed-settings.json`. It sets the gateway, the models and the IO MCP; turns
@@ -39,9 +56,8 @@ Person's computer                                   IO (the DGX for this POC)   
   masking, the streamed restore and the refusal when a known value would still leave.
 - **The IO service** keeps the original files and the vault, using io's `privacy.py` for suggestions, codes and the
   session vault. It also serves the consent page, the coded query engine, minis and Excel exports.
-- **The IO MCP** is a ~200-line stdio server with only the standard library. It runs on the person's computer
-  because only it can read the attached file. It has five tools: `io_open`, `io_read`, `io_execute`,
-  `io_publish`, `io_export`.
+- **IO's tools.** The hosted MCP has six tools: `io_add_file` (a drop link), `io_files`, `io_read`, `io_execute`,
+  `io_publish` and `io_export`. The local one has `io_open(path)` in place of the first two.
 
 ## Phase 0: what stock Desktop supports
 
@@ -62,10 +78,9 @@ says so. "Seen" means I saw it happen here.
 | 10 | Licensing, commercial terms? | **Not checked: the owner needs to read the terms.** Gateway mode is documented for organisations. Whether IO may offer it to NGOs, and on which terms, is a legal question I didn't try to answer. |
 
 Two findings that shape the design:
-- **Only Claude models appear in the picker.** Desktop drops IDs it can't match to a Claude model, even with
-  `behavesAs` ("is not an Anthropic model and was removed from the list"). DeepSeek can't be offered by its own
-  name. I didn't disguise it under a Claude name. The gateway still accepts any model it lists, so this is a
-  picker rule, not a routing limit.
+- **Only Claude names appear in the picker, but any model can answer.** Desktop drops IDs it can't match to a
+  Claude model, even with `behavesAs` ("is not an Anthropic model and was removed from the list"). The gateway
+  picks the model behind each name (`LOCKSTOCK_ROUTES`). See "Other models".
 - **Chat mode is the Agent SDK running on the person's computer**, with local tools (Read, Write, Edit, Glob,
   WebSearch, web_fetch, artifact tools, skills). Each request carries a ~21k-token system prompt and 20 tools. The
   prompt cache makes that cheap after the first turn.
@@ -126,12 +141,46 @@ The reusable pattern: **the model writes logic against a coded or synthetic sche
 where the person looks.** Native Desktop artifacts don't fit this pattern because they are built from tool inputs,
 which keep codes so Claude's code stays consistent. Use minis for anything that needs real values.
 
+## Other models (DeepSeek now, Sarvam later)
+
+**Routing works; only the menu label is fixed.** Desktop asks for a Claude name, and `LOCKSTOCK_ROUTES` in the
+gateway maps that name to the model that answers. With both names routed to DeepSeek V4.1 Flash on idli-remote,
+DeepSeek handled the whole journey in Desktop:
+- it called `io_open`;
+- the person approved the file on the review page;
+- it ran a query and answered "households per village" correctly (Velhe 11, Shirwal 9, Khandala 7, Bhor 6,
+  Pimpalgaon 4, Ambegaon 3, all checked against the file).
+
+The menu still says "claude-sonnet-5.5", so tell people which model is really answering.
+([62](shots/62-deepseek-io-open.png), [65](shots/65-deepseek-answer.png), [66](shots/66-deepseek-retry.png))
+
+What this turned up:
+- **Unsigned reasoning came back unmasked (fixed).** DeepSeek returns its reasoning as `thinking` blocks with an
+  empty signature. io's masker skips thinking blocks, since Claude's are signed and can't be edited. So
+  DeepSeek's reasoning, restored with real names on the person's screen, went out again on the next turn, and
+  io's leak check refused that turn (403). The gateway now drops unsigned thinking blocks from earlier turns:
+  nothing can verify them, and no model needs its old reasoning back (test 15).
+- **DeepSeek once invented a code.** It greeted a test user as "NAME_001" because the model note uses that as an
+  example. This is harmless, but it shows that weaker models take the note literally.
+
+**Sarvam (production).** Sarvam hosts open-weights models behind an OpenAI-style API. Their docs list
+`/v2/chat/completions` with tool calling, and models including sarvam-105b, glm5.3, gemma4 and a DeepSeek V4
+Flash build. They don't offer Sonnet, and they don't need to, given the routing above. Two pieces of work and one
+unknown:
+- **A format bridge.** Desktop speaks Anthropic's Messages API, and Sarvam doesn't. idli-remote speaks both, so
+  DeepSeek needed no bridge. For Sarvam the gateway needs a bridge for messages, tool calls and streamed
+  events. LiteLLM's proxy does this; we could also write our own. It can be tested without Desktop.
+- **Auth.** Their docs disagree on whether the key goes in `api-subscription-key` or `Authorization: Bearer`.
+  Test it with a real key.
+- **Quality is the unknown.** Every Desktop request carries a ~21k-token system prompt and about 20 tools.
+  DeepSeek coped on one multi-step question. sarvam-105b is untested.
+
 ## Privacy: what is covered, and what isn't
 
 How privacy was checked: `tests/audit_wire.py` searches every body the gateway forwarded for each known private
-value (names, phones, household IDs, villages, secret tokens). It prints only counts, never bodies. In the live
-session: 46 requests, 0 hits. `tests/test_gateway.py` (14 tests, fake upstream and fake scanner, no internet)
-covers:
+value (names, phones, household IDs, villages, secret tokens). It prints only counts, never bodies. In the first
+live session: 46 requests, 0 hits. On the event path (12-01): 10 requests, 0 of 600 values.
+`tests/test_gateway.py` (16 tests, fake upstream and fake scanner, no internet) covers:
 - refusal of unknown keys, and the upstream key swap;
 - typed values coded, then restored across 3-character stream chunks;
 - history coded again;
@@ -146,7 +195,9 @@ covers:
 - export with real values, and path traversal blocked;
 - budget returning 402;
 - the MCP never passing a secret URL to the model;
-- synthetic numbers.
+- synthetic numbers;
+- unsigned thinking dropped;
+- the event config, hosted MCP and drop page, from file to coded query (test 16).
 
 A design choice worth keeping: **the model's SQL runs on the coded copy, never the original.** My first version
 ran it on the original and coded the results. That would have let `substr(name, 1, 1)` spell out a hidden name
@@ -173,9 +224,20 @@ Not covered, or not proven:
   by itself (the test Firefox ran with a custom profile). Claude then showed the person the review link, which
   worked ([44](shots/44-csv-timeout.png)). On a normal desktop the browser should open by itself: not verified.
 - **The proxy and vault are io's code**, used as they are. Their known limits (io `docs/claude-masked-sandbox.md`)
-  carry over.
+  carry over. One fix went into io (`f5ac3d84` on `acumen_v0`, not pushed):
+  - **The problem:** fuzzy matching compared every phrase of a text with every known value. With one 200-row file
+    (602 values), a single Desktop request took minutes, and the rest queued behind its lock. My earlier run of
+    all 18 simulation files under one test user (6,341 values) made it worse.
+  - **The fix:** candidates are now grouped by length and checked with cheap upper bounds first.
+  - **Checked:** the same output as before on 41 test texts, and io's 106 privacy and proxy tests pass. The
+    system prompt now takes 4.8 s instead of ~23 s, once per vault change, since io caches each string.
 
-## Setup for a new person (Linux, as done here)
+## Setup for a new person
+
+**For events, see [events.md](events.md):** install the app, turn on developer mode, import one file, and
+Continue. The rest of this section is the IT-managed path used first.
+
+### IT-managed (Linux, as done first)
 
 1. Add Anthropic's apt repository, then run `apt install claude-desktop` (4 commands, documented).
 2. The admin installs `managed-settings.json` (one root-owned file).
@@ -188,7 +250,7 @@ The person sees two screens before they can chat: the welcome, then Continue. Th
 - **Friction to remove:** handing out the key file. A credential helper that pairs the computer on first launch,
   like `idli /pair`, would remove step 3.
 - **Linux headless only:** Desktop needed a dbus session and an unlocked keyring, or the window froze on a keyring
-  prompt (`desktop/run-headless.sh`). A normal Linux desktop has both.
+  prompt (`tests/desktop/run-headless.sh`). A normal Linux desktop has both.
 
 ## Cost
 
@@ -198,7 +260,11 @@ when the budget is spent. Haiku 5.5 is about 20 times cheaper, and Desktop alrea
 
 ## Not verified (needs a person or another machine)
 
-- Mac and Windows, and Install as app there with gateway mode.
+- Mac and Windows, including the click-through Import configuration (the file dialog can't hand over files on this
+  headless machine; the imported file itself was proven by placing it where the import puts it), and Install as
+  app there with gateway mode.
+- The gateway on a real https hostname (needed for the event).
+- Sarvam: the format bridge, auth and model quality.
 - Installing a mini on a phone, and opening it over a real hostname (it needs `https://`, as `privacy.idli.cc`
   already has through the tunnel).
 - The review page opening by itself in a normal browser.
@@ -208,31 +274,35 @@ when the budget is spent. Haiku 5.5 is about 20 times cheaper, and Desktop alrea
 
 ## Next steps
 
-1. Run the gateway on IO's hostname behind the existing Cloudflare tunnel, and point `inferenceGatewayBaseUrl`
-   at it.
-2. Pairing instead of key files.
-3. Restore codes in Write tool inputs for `.html` files, so native artifacts can show real values on the person's
+1. Run the gateway on IO's hostname behind the existing Cloudflare tunnel (events.md, step 1). This is the
+   owner's call.
+2. A one-machine test on a real Mac and on a Windows PC, following events.md word for word.
+3. Hand out config files without a USB stick: a per-event page that issues one file per person, or Desktop's
+   bootstrap URL.
+4. The Sarvam format bridge, then a scenario run on sarvam-105b.
+5. Restore codes in Write tool inputs for `.html` files, so native artifacts can show real values on the person's
    own computer. This needs care with Edit.
-4. Expiring and revocable mini links, and organisation sharing.
-5. A Mac test.
+6. Expiring and revocable mini links, and organisation sharing.
 
 ## What not to build
 
 - Our own chat app or a fork of Claude. Stock Desktop did everything above.
 - A second agent loop. Claude plus five MCP tools was enough.
 - Our own artifact runtime inside Desktop. Minis served by IO already work without Claude.
-- Tricks to put non-Claude models in the picker under Claude names.
-- Attachment interception in the gateway. Attachments never reach it, so the MCP is the place.
+- Our own model picker. Desktop shows Claude names, and the gateway decides what answers them; tell people which
+  model is really answering.
+- Attachment interception in the gateway. Attachments never reach it, so files go in through IO's drop page (or the local MCP).
 
 ## Files
 
 - `gateway/gateway.py`: the gateway.
 - `gateway/ioservice.py`: the IO service.
 - `gateway/ctl.sh`: start and stop.
-- `mcp/io_mcp.py`: the IO MCP.
-- `desktop/`:
-  - `managed-settings.json` and `io-key-helper`: Desktop's config and key helper;
-  - `run-headless.sh`, `drive.sh` and `round.sh`: the headless test harness.
+- `gateway/hosted_mcp.py`: IO's tools, hosted on IO (events).
+- `mcp/io_mcp.py`: the same tools as a local MCP (needs Python).
+- `desktop/`: `managed-settings.json` and `io-key-helper`, the IT-managed config.
+- `tests/desktop/`: the headless harness (`run-headless.sh`, `drive.sh`, `round.sh`) and `drop_and_share.py`
+  (acts as the person in a browser).
 - `tests/`:
   - `test_gateway.py`: the tests;
   - `audit_wire.py`: the wire audit;
