@@ -32,9 +32,14 @@ REASONS = [('identifier', 'Its heading says it identifies someone'), ('validator
            ('scanner unavailable', 'Checked by patterns only')]
 
 
-def plain_reason(reason):
+def plain_reason(reason, hidden=False):
+    """io's reason for a suggestion, in plain words. io's scanner hides a column when most of its cells look private
+    ("span-coverage"), which has no wording of its own; it read "nothing that identifies a person found" on a hidden
+    column of surveyors' names (2026-12-01)."""
     hits = [text for key, text in REASONS if key in reason]
-    return '; '.join(hits) or 'Nothing that identifies a person found'
+    if hits:
+        return '; '.join(hits)
+    return 'Most cells look like names, phone numbers or IDs' if hidden else 'Nothing that identifies a person found'
 
 
 def now():
@@ -139,6 +144,17 @@ class Workspace:
                                                  'token': secrets.token_urlsafe(18), 'consent': None})
         return ds
 
+    def readable(self, ds):
+        """Whether the file opens as at least one table. One that doesn't is removed again (unless approved before),
+        so the person hears why at once instead of a failed check, and Claude never lists it."""
+        try:
+            return bool(self.sheets(ds))
+        except Exception:  # noqa: BLE001: any reader failure means the same thing to the person
+            if not self.approved(ds):
+                import shutil
+                shutil.rmtree(self.dataset_dir(ds), ignore_errors=True)
+            return False
+
     def datasets(self):
         """Newest first."""
         found = []
@@ -222,7 +238,7 @@ class Workspace:
                     frame1 = privacy._frame(path, sheet)[[r['column']]]
                     coded = privacy._code_frame(frame1, {r['column']: True}, PseudonymMap())
                     r['as_sent'] = coded[r['column']].head(3).astype(str).tolist()
-                r['reason'] = plain_reason(r['reason'])
+                r['reason'] = plain_reason(r['reason'], r['mask'])
             out[sheet] = rows
         return out
 
@@ -582,69 +598,139 @@ def consent_page(ws, ds, token, sugg, n=PREVIEW_ROWS):
 <form id=form method=post><div id=bar><span id=note class="note dim"></span><span id=hide></span>
 <button type=button id=preview>Preview</button><button type=button id=back style="display:none">Back</button>
 <button name=action value=cancel>Cancel</button><button class=go name=action value=approve>Share with codes</button></div></form>
-<script id=data type="application/json">{data}</script><script>{REVIEW_JS}</script>"""
+<script id=data type="application/json">{data}</script><script>{REVIEW_JS}</script>
+<script>const pos=sessionStorage.getItem('ioPos'); if(pos) document.querySelector('.file').textContent+=' · file '+pos;</script>"""
     return PAGE.format(title='Review ' + html.escape(meta['file']), body=body)
 
 
 def drop_page():
-    body = """<div class=card><h1>Add a spreadsheet for Claude</h1>
-<p class=dim>Excel (.xlsx, .xls) or CSV, up to 50 MB. Next you see it as a sheet and choose which columns the AI model
-may see.</p>
-<label id=zone><b>Drop your file here</b><br><span class=dim>or click to choose one</span>
-<input id=f type=file accept=".xlsx,.xls,.xlsm,.csv" style="display:none"></label>
+    body = """<div class=card><h1>Add spreadsheets for Claude</h1>
+<p class=dim>Excel (.xlsx) or CSV, up to 50 MB each. Next you see each one as a sheet and choose which columns the
+AI model may see. Other files in a folder are skipped.</p>
+<label id=zone><b>Drop files or a folder here</b><br><span class=dim>or click to choose files</span>
+<input id=f type=file multiple accept=".xlsx,.xlsm,.csv" style="display:none"></label>
+<p id=pick class=dim><a href=# id=folder>Choose a folder instead</a>
+<input id=d type=file webkitdirectory multiple style="display:none"></p>
 <div id=work style="display:none"><p id=step></p><div class=track><div id=fill></div></div><p id=sub class=dim></p></div>
+<div id=list style="display:none"><ul id=items></ul><p><button class=go id=review></button> <a href="" class=dim>Add more</a></p></div>
 <p id=msg class=dim></p></div>
 <style>.track{height:6px;border-radius:3px;background:var(--panel);overflow:hidden;margin:6px 0 10px}
 #fill{height:100%;width:0;background:var(--hi);transition:width .2s}
 #fill.wait{width:30%;animation:slide 1.4s ease-in-out infinite}
-@keyframes slide{0%{margin-left:-30%}100%{margin-left:100%}} #step{margin:20px 0 0;color:var(--hi)}</style>
+@keyframes slide{0%{margin-left:-30%}100%{margin-left:100%}} #step{margin:20px 0 0;color:var(--hi)}
+#items{padding-left:18px;line-height:1.7} #items .bad{color:var(--hi)} #pick a,#list a{color:var(--dim)}</style>
 <script>
 const $=id=>document.getElementById(id);
-const zone=$('zone'), msg=$('msg');
+const zone=$('zone'), msg=$('msg'), fill=$('fill');
+const SHEET=/\\.(xlsx|xlsm|csv)$/i, MAX=50*1024*1024, ASK_ABOVE=5, LIMIT=100;
 let busy=false;
+sessionStorage.removeItem('ioQueue'); sessionStorage.removeItem('ioPos');
 window.addEventListener('beforeunload', e=>{ if(busy){ e.preventDefault(); e.returnValue=''; } });
-function show(step, sub){ $('zone').style.display='none'; $('work').style.display=''; $('step').textContent=step; $('sub').textContent=sub||''; }
-function fail(text){ busy=false; $('work').style.display='none'; $('zone').style.display=''; msg.textContent=text; }
-function send(file){
-  if(!file||busy) return;
-  if(file.size>50*1024*1024){msg.textContent='That file is larger than 50 MB.';return}
+function show(step, sub){ zone.style.display='none'; $('pick').style.display='none'; $('work').style.display='';
+  $('step').textContent=step; $('sub').textContent=sub||''; }
+function reset(text){ busy=false; $('work').style.display='none'; zone.style.display=''; $('pick').style.display='';
+  msg.textContent=text||''; }
+async function dropped(dt){  // files, and the files inside dropped folders
+  const entries=[...(dt.items||[])].map(i=>i.webkitGetAsEntry&&i.webkitGetAsEntry()).filter(Boolean);
+  if(!entries.length) return [...dt.files];
+  const out=[];
+  async function walk(e){
+    if(e.isFile){ out.push(await new Promise((ok,no)=>e.file(ok,no))); return }
+    const r=e.createReader(); let batch;
+    do{ batch=await new Promise((ok,no)=>r.readEntries(ok,no)); for(const c of batch) await walk(c) }while(batch.length);
+  }
+  for(const e of entries) await walk(e);
+  return out;
+}
+async function start(all){
+  if(busy) return;
+  all=[...all];
+  const old=all.filter(f=>/\\.xls$/i.test(f.name));
+  const files=all.filter(f=>SHEET.test(f.name)&&!f.name.startsWith('~$'));  // ~$ = Excel's lock files
+  const skipped=all.length-files.length-old.length;
+  if(!files.length){ reset(old.length ? 'Old Excel files (.xls) can\\'t be read yet. Open them in Excel and save as .xlsx.'
+                                      : 'No Excel or CSV files there. IO adds spreadsheets only.'); return }
+  if(files.length>LIMIT){ reset('That is '+files.length+' spreadsheets. Add at most '+LIMIT+' at a time.'); return }
+  if(files.length>ASK_ABOVE && !confirm('Add '+files.length+' spreadsheets?'+(skipped+old.length?' '+(skipped+old.length)+' other files will be skipped.':'')
+                                        +'\\nYou review each one before Claude sees it.')){ reset(); return }
   busy=true; msg.textContent='';
-  show('Uploading '+file.name+'…', 'Keep this tab open.');
-  const x=new XMLHttpRequest();
-  x.open('POST', location.href);
-  x.setRequestHeader('X-IO-Filename', encodeURIComponent(file.name));
-  x.upload.onprogress=e=>{ if(e.lengthComputable){ const p=Math.round(100*e.loaded/e.total);
-    $('fill').style.width=p+'%'; $('step').textContent='Uploading '+file.name+': '+p+'%'; } };
-  x.onerror=()=>fail('Upload failed. Check your connection and try again.');
-  x.onload=()=>{ let j={}; try{ j=JSON.parse(x.responseText) }catch(e){}
-    if(x.status===200&&j.next){ check(j.next, file.name) } else { fail(j.error||'Upload failed. Try again.') } };
-  x.send(file);
+  const results=[];
+  for(let i=0;i<files.length;i++){
+    const f=files[i], of=files.length>1 ? ' ('+(i+1)+' of '+files.length+')' : '';
+    try{ const [next, shared]=await upload(f, of);
+         if(shared&&files.length>1){ results.push({name:f.name, shared:true}); continue }  // reviewed before: nothing to do
+         await check(f, next, of); results.push({name:f.name, next}) }
+    catch(e){ results.push({name:f.name, error:e.message}) }
+  }
+  busy=false;
+  const ready=[...new Set(results.filter(r=>r.next).map(r=>r.next))];
+  if(results.length===1&&!skipped&&!old.length){ if(ready.length) location.href=ready[0]; else reset(results[0].error); return }
+  summary(results, ready, skipped, old.length);
 }
-async function check(next, name){
-  $('fill').style.width=''; $('fill').className='wait';
+function upload(file, of){
+  return new Promise((ok, no)=>{
+    if(file.size>MAX) return no(new Error('larger than 50 MB'));
+    fill.className=''; fill.style.width='0';
+    show('Uploading '+file.name+of+'…', 'Keep this tab open.');
+    const x=new XMLHttpRequest();
+    x.open('POST', location.href);
+    x.setRequestHeader('X-IO-Filename', encodeURIComponent(file.name));
+    x.upload.onprogress=e=>{ if(e.lengthComputable){ const p=Math.round(100*e.loaded/e.total);
+      fill.style.width=p+'%'; $('step').textContent='Uploading '+file.name+of+': '+p+'%'; } };
+    x.onerror=()=>no(new Error('upload failed; check your connection'));
+    x.onload=()=>{ let j={}; try{ j=JSON.parse(x.responseText) }catch(e){}
+      if(x.status===200&&j.next) ok([j.next, j.approved]); else no(new Error(j.error||'upload failed')); };
+    x.send(file);
+  });
+}
+async function check(file, next, of){
+  fill.style.width=''; fill.className='wait';
   const t0=Date.now();
-  const tick=()=>{ const s=Math.round((Date.now()-t0)/1000);
-    show('Performing privacy checks… '+s+'s',
-         'Uploaded. A big file takes a minute or two. Keep this tab open; next you choose what to hide.'); };
+  const tick=()=>show('Performing privacy checks'+of+'… '+Math.round((Date.now()-t0)/1000)+'s',
+                      file.name+'. A big file takes a minute or two. Keep this tab open.');
   tick(); const timer=setInterval(tick, 1000);
-  try{
-    const r=await fetch(next);  // IO checks the columns now and remembers the result, so the next page opens at once
-    clearInterval(timer);
-    if(!r.ok) throw new Error();
-    busy=false; location.href=next;
-  }catch(e){ clearInterval(timer); fail('Checking the file failed. Drop it again; it is already uploaded, so it will be quicker.'); }
+  try{ const r=await fetch(next); if(!r.ok) throw 0 }  // IO checks the columns now, so the review opens at once
+  catch(e){ throw new Error('the privacy check failed; add it again') }
+  finally{ clearInterval(timer) }
 }
-$('f').onchange=e=>send(e.target.files[0]);
+function summary(results, ready, skipped, old){
+  $('work').style.display='none'; $('list').style.display='';
+  const ul=$('items');
+  for(const r of results){ const li=document.createElement('li'); li.textContent=r.name+(r.error ? ': '+r.error : r.shared ? ': already shared' : '');
+    if(r.error) li.className='bad'; ul.appendChild(li) }
+  const notes=[];
+  if(skipped) notes.push(skipped+' other file'+(skipped>1?'s':'')+' skipped');
+  if(old) notes.push(old+' old .xls file'+(old>1?'s':'')+' skipped: save them as .xlsx');
+  msg.textContent=notes.join('. ');
+  const b=$('review');
+  if(!ready.length){ b.style.display='none'; return }
+  b.textContent='Review '+ready.length+' file'+(ready.length>1?'s':'');
+  b.onclick=()=>{ sessionStorage.setItem('ioQueue', JSON.stringify(ready.slice(1).map((u,i)=>[u, i+2, ready.length])));
+                  sessionStorage.setItem('ioPos', '1 of '+ready.length); location.href=ready[0]; };
+}
+$('f').onchange=e=>start(e.target.files);
+$('d').onchange=e=>start(e.target.files);
+$('folder').onclick=e=>{ e.preventDefault(); $('d').click() };
 zone.ondragover=e=>{e.preventDefault();zone.classList.add('over')};
 zone.ondragleave=()=>zone.classList.remove('over');
-zone.ondrop=e=>{e.preventDefault();zone.classList.remove('over');send(e.dataTransfer.files[0])};
+zone.ondrop=async e=>{ e.preventDefault(); zone.classList.remove('over'); start(await dropped(e.dataTransfer)) };
 </script>"""
-    return PAGE.format(title='Add a file', body=body)
+    return PAGE.format(title='Add files', body=body)
 
 
-def done_page(text):
+# After a review: open the next file the person added in the same go, if any (kept in this tab only).
+NEXT_JS = """<script>try{const q=JSON.parse(sessionStorage.getItem('ioQueue')||'[]');
+if(q.length){const [u,i,n]=q.shift(); sessionStorage.setItem('ioQueue',JSON.stringify(q)); sessionStorage.setItem('ioPos',i+' of '+n);
+const h=document.querySelector('h1'); h.textContent=h.textContent.replace(/ Go back to Claude.*$/,'');
+document.querySelector('p.dim').textContent='Opening file '+i+' of '+n+'…'; setTimeout(()=>location.replace(u),800)}
+else if(sessionStorage.getItem('ioPos')){sessionStorage.removeItem('ioPos');
+document.querySelector('p.dim').textContent='That was the last file. You can close this tab and go back to Claude.'}}catch(e){}</script>"""
+
+
+def done_page(text, queue=False):
     return PAGE.format(title='IO', body=f"<div class='card ok'><h1>{html.escape(text)}</h1>"
-                                         "<p class=dim>You can close this tab and go back to Claude.</p></div>")
+                                         "<p class=dim>You can close this tab and go back to Claude.</p></div>"
+                                         + (NEXT_JS if queue else ''))
 
 
 def handle_public(gw, h, path):
@@ -670,13 +756,13 @@ def handle_public(gw, h, path):
                     return send_json(h, 200, {'sheets': ws.preview(parts[2], hide)})
                 form = parse_qs(raw)
                 if (form.get('action') or [''])[0] != 'approve':
-                    return send_html(h, 200, done_page('Nothing was shared.'))
+                    return send_html(h, 200, done_page('Nothing was shared.', queue=True))
                 hide = set(form.get('hide', []))
                 cols = {r['column']: (r['column'] in hide) for rows in ws.suggestions(parts[2]).values() for r in rows}
                 ws.approve(parts[2], cols)
-                return send_html(h, 200, done_page('Shared with codes. Go back to Claude and say "done".'))
+                return send_html(h, 200, done_page('Shared with codes. Go back to Claude and say "done".', queue=True))
             if ws.approved(parts[2]):
-                return send_html(h, 200, done_page('Already approved.'))
+                return send_html(h, 200, done_page('Already approved.', queue=True))
             return send_html(h, 200, consent_page(ws, parts[2], t, ws.suggestions(parts[2])))
         if parts[0] == 'drop' and len(parts) == 2:  # /drop/<user>?t=...: the person adds a file in their browser
             ws = gw.workspace(parts[1])
@@ -687,10 +773,15 @@ def handle_public(gw, h, path):
                 if not 0 < n <= 50 * 1024 * 1024:
                     return send_json(h, 413, {'error': 'The file is empty or larger than 50 MB.'})
                 name = unquote(h.headers.get('X-IO-Filename', 'file.xlsx'))
-                if not re.search(r'\.(xlsx|xlsm|xls|csv)$', name, re.I):
-                    return send_json(h, 415, {'error': 'Please add an Excel or CSV file.'})
+                if re.search(r'\.xls$', name, re.I):
+                    return send_json(h, 415, {'error': "old Excel files (.xls) can't be read yet; save it as .xlsx"})
+                if not re.search(r'\.(xlsx|xlsm|csv)$', name, re.I):
+                    return send_json(h, 415, {'error': 'not an Excel or CSV file'})
                 ds = ws.add(name, h.rfile.read(n))
-                return send_json(h, 200, {'next': f"{gw.base_path}/consent/{parts[1]}/{ds}?t={ws.meta(ds)['token']}"})
+                if not ws.readable(ds):
+                    return send_json(h, 422, {'error': "IO couldn't read it as a table"})
+                return send_json(h, 200, {'next': f"{gw.base_path}/consent/{parts[1]}/{ds}?t={ws.meta(ds)['token']}",
+                                          'approved': ws.approved(ds)})
             return send_html(h, 200, drop_page())
         if parts[0] == 'm' and len(parts) >= 3:  # /m/<user>/<slug>/[data/<dataset>.json]?t=...
             ws = gw.workspace(parts[1])

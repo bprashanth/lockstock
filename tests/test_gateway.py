@@ -380,7 +380,8 @@ class GatewayTest(unittest.TestCase):
         self.assertEqual(self.req('GET', '/drop/bob?t=nope')[0], 403)
         st, _, page = self.req('GET', f'/drop/bob?t={t}')
         self.assertEqual(st, 200)
-        self.assertIn(b'Drop your file here', page)
+        self.assertIn(b'Drop files or a folder here', page)
+        self.assertIn(b'webkitdirectory', page)  # a whole folder; only its spreadsheets are added
         csv = 'Name,Village,Score\nFarida Contractor,Kasewadi,7\nRavi Shinde,Bhor,9\n'.encode()
         st, _, out = self.req('POST', f'/drop/bob?t={t}', raw=csv, headers={'X-IO-Filename': 'scores.csv'})
         nxt = json.loads(out)['next']
@@ -545,6 +546,40 @@ class GatewayTest(unittest.TestCase):
         rows = tool('io_execute', {'dataset': ds, 'sql': f'SELECT _row, Done FROM "{sheet["table"]}" ORDER BY _row'})['rows']
         self.assertEqual(rows, [[5, 8], [6, 11]])  # Atri's Done is D6, as in Excel
 
+
+    def test_23_csv_from_windows_excel_opens_and_a_bad_file_says_why(self):
+        """Excel on Windows saves CSV as Windows-1252, not UTF-8 ("Müller" has the byte 0xFC). Such files failed the
+        privacy check with nothing but "Checking the file failed" (owner's field data, 2026-12-01)."""
+        cfg_file = self.tmp / 'ivan.json'
+        subprocess.run([PY, '-I', str(ROOT / 'gateway' / 'gateway.py'), 'event-config', 'ivan', '--out', str(cfg_file)],
+                       env=self.env, check=True, capture_output=True)
+        mcp_path = json.loads(cfg_file.read_text())['managedMcpServers'][0]['url'].split(str(self.port), 1)[1]
+        tool = lambda n, a=None: json.loads(json.loads(self.req('POST', mcp_path, {'jsonrpc': '2.0', 'id': 1,
+            'method': 'tools/call', 'params': {'name': n, 'arguments': a or {}}})[2])['result']['content'][0]['text'])
+        tool('io_add_file')
+        t = json.loads((self.tmp / 'data' / 'ivan' / 'workspace' / 'drop.json').read_text())['token']
+        drop = lambda raw, name: self.req('POST', f'/drop/ivan?t={t}', raw=raw, headers={'X-IO-Filename': name})
+        csv = 'Plot,Species,Collector,DBH\nP1,Ficus benghalensis,Jürgen Müller,30.2\nP2,Syzygium cumini,Jürgen Müller,12.5\n'
+        st, _, out = drop(csv.encode('cp1252'), 'regen.csv')
+        self.assertEqual(st, 200)
+        url = json.loads(out)['next']
+        st, _, page = self.req('GET', url)
+        self.assertEqual(st, 200)
+        self.assertIn('Ficus benghalensis', page.decode())  # read right, not mangled
+        self.req('POST', url, raw=b'action=approve&hide=Collector', headers={'Content-Type': 'application/x-www-form-urlencoded'})
+        ds = tool('io_files')['datasets'][0]['dataset']
+        table = tool('io_read', {'dataset': ds})['sheets'][0]['table']
+        rows = tool('io_execute', {'dataset': ds, 'sql': f'SELECT Species, Collector FROM "{table}" ORDER BY Plot'})['rows']
+        self.assertEqual(rows[0][0], 'Ficus benghalensis')
+        self.assertNotIn('Müller', json.dumps(rows, ensure_ascii=False))  # the hidden column is still coded
+        # a file that isn't a table says so at once, and isn't kept for Claude to find
+        st, _, out = drop(b'PK\x03\x04 not really a workbook', 'broken.xlsx')
+        self.assertEqual((st, json.loads(out)['error']), (422, "IO couldn't read it as a table"))
+        self.assertEqual(len(tool('io_files')['datasets']), 1)
+        self.assertEqual(drop(b'x', 'old.xls')[0], 415)
+        # after a review, the next file added in the same go opens (the queue lives in the browser tab)
+        self.assertIn(b'ioQueue', self.req('POST', url, raw=b'action=cancel',
+                                           headers={'Content-Type': 'application/x-www-form-urlencoded'})[2])
 
 class SharedHostname(unittest.TestCase):
     def test_17_path_prefix_and_cloudflare_headers(self):

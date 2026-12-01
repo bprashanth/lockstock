@@ -13,12 +13,13 @@ ask questions about their spreadsheets and get dashboards; the AI model sees cod
 You need your own `io-<your name>.json` from the organisers. It holds your key, so keep it to yourself.
 
 1. Install Claude from [claude.com/download](https://claude.com/download), open it, and don't sign in.
-2. **Help → Troubleshooting → Enable Developer Mode… → Enable.** (On Windows the menus are under ☰, top left.)
-3. **Developer → Configure Third-Party Inference… → Default ▾ (top right) → Import configuration…**, choose your
-   file, then **Apply Changes → Relaunch → Continue**.
-4. Ask Claude about your spreadsheet. Open the link it gives you and drop the file in. It opens as a sheet with
-   the columns we suggest hiding in orange: click a column to hide or show it, **Preview** to see what the AI
-   model gets, then **Share with codes**, and say **done** in Claude.
+2. **Help -> Troubleshooting -> Enable Developer Mode… -> Enable.** (On Windows the menus are under ☰, top left.)
+3. **Developer -> Configure Third-Party Inference… -> Default v (top right) -> Import configuration…**, choose your
+   file, then **Apply Changes -> Relaunch -> Continue**.
+4. Ask Claude about your spreadsheet. Open the link it gives you and drop the file in (or several, or a whole
+   folder: only its Excel and CSV files are added). Each opens as a sheet with the columns we suggest hiding in
+   orange: click a column to hide or show it, **Preview** to see what the AI model gets, then **Share with codes**;
+   the next file opens by itself. Then say **done** in Claude.
 
 Organiser steps and what is and isn't tested yet: [docs/events.md](docs/events.md). Open questions: [todos/](todos/).
 
@@ -55,5 +56,5 @@ gateway/ctl.sh config NAME 3      # NAME's Desktop file, US$3 budget: ~/lockstoc
     model and a fake scanner, so it needs no internet.
   - `audit_wire.py`: checks private values against what left the gateway.
   - `fixtures/`: synthetic data.
-  - `desktop/`: the headless Desktop harness and `drop_and_share.py`.
+  - `desktop/`: the headless Desktop harness, `drop_and_share.py` (one file) and `drop_many.py` (a folder).
 - `docs/`, `narrative/`, `chronology/`: as in io and silo.

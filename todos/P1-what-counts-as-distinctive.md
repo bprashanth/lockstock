@@ -33,3 +33,6 @@ More examples (2026-12-01, camera-trap rerun):
   four or more decimals count as a GPS coordinate. Numbers the query computed aren't anyone's location.
 - the hidden title row "Table 2. Secondary school attendance…" (in a hidden Block column) went out as a code, and
   the model listed it as a fourth block on the dashboard.
+- the heading rule hides any column whose name holds "name": `acc_name` (accepted species name) and
+  `Forest_name` in the owner's restoration CSVs. The person can show them with a click, but a field ecologist's
+  files are full of species and site names that identify no one (2026-12-01).
