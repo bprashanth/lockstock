@@ -5,7 +5,7 @@ It checks the person's IO key, picks their workspace, and hands the request to i
 (io/desktop/lib/ccproxy.py), which codes private values going out and restores them coming back. The upstream
 credential (idli-remote) is added here and never reaches the person's computer.
 
-Run: io/desktop/.venv/bin/python -I gateway/gateway.py --port 8870
+Run: .venv/bin/python -I gateway/gateway.py serve --port 8870   (make .venv from requirements.txt; io's code from ../io)
 """
 import argparse
 import datetime as dt

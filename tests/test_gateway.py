@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Regression and privacy tests for the IO gateway, IO service and MCP, against a fake upstream and fake scanner.
 
-Run: ../io/desktop/.venv/bin/python -m unittest tests/test_gateway.py   (from the lockstock folder)
+Run: .venv/bin/python -m unittest tests/test_gateway.py   (from the lockstock folder)
 Nothing here reaches the internet. The fake upstream records every body the gateway would have sent out.
 """
 import http.client

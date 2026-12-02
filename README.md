@@ -6,7 +6,9 @@ ask questions about their spreadsheets and get dashboards; the AI model sees cod
 - **Why and what we learnt:** [narrative/2026-12-01-stock-desktop-opening.md](narrative/2026-12-01-stock-desktop-opening.md)
 - **Full findings, with screenshots:** [docs/report.md](docs/report.md)
 - **Installing at an event (the authority):** [docs/events.md](docs/events.md)
+- **Design notes (DuckDB, tables, agent or not):** [docs/design.md](docs/design.md)
 - **What happened when:** [chronology/](chronology/)
+- **Handoffs to other agents:** [handoff/](handoff/)
 
 ## Quickstart (Mac and Windows)
 
@@ -25,9 +27,13 @@ Organiser steps and what is and isn't tested yet: [docs/events.md](docs/events.m
 
 ## Running IO (organisers and developers)
 
-Needs `../io` checked out beside this repo (its `desktop/.venv` has the Python packages).
+Needs Python 3.12, [uv](https://docs.astral.sh/uv/) and `../io` checked out beside this repo. Lockstock has its
+own packages; from io it uses only the privacy and file-reading code (10 files in `io/desktop/lib`: `ccproxy`,
+`privacy`, `privacy_engine/`, `filekit`, `maskcopy`, `wirelog`; set `IO_DESKTOP` to use another checkout). Tested
+with io `6fa3f689`.
 
 ```
+uv venv && uv pip install -r requirements.txt     # once: makes .venv here
 gateway/ctl.sh restart            # start / stop / restart; settings in ~/.config/lockstock/gateway.env
 gateway/ctl.sh config NAME 3      # NAME's Desktop file, US$3 budget: ~/lockstock-data/run/io-NAME.json
 ```
@@ -52,7 +58,7 @@ gateway/ctl.sh config NAME 3      # NAME's Desktop file, US$3 budget: ~/lockstoc
   it's for IT-managed installs and development.
 - `desktop/`: the IT-managed config (`managed-settings.json`) and its key helper.
 - `tests/`:
-  - `test_gateway.py`: run with `../io/desktop/.venv/bin/python -m unittest tests/test_gateway.py`. It uses a fake
+  - `test_gateway.py`: run with `.venv/bin/python -m unittest tests/test_gateway.py`. It uses a fake
     model and a fake scanner, so it needs no internet.
   - `audit_wire.py`: checks private values against what left the gateway.
   - `fixtures/`: synthetic data.
