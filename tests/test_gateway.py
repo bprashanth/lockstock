@@ -828,6 +828,65 @@ class GatewayTest(unittest.TestCase):
         self.assertIsNotNone(sent)
         self.assertIn('Meera', json.dumps(sent))
 
+    def test_29_lat_long_defaults_to_donut_and_supports_synthetic_mode(self):
+        """Lat/long columns default to Donut geomasking (0.5-2 km shift) in the review UI, allow switching to
+        Synthetic in Preview/Approve, never leak real coordinates to SQL, and export real coordinates for the user."""
+        import math
+        cfg_file = self.tmp / 'neha.json'
+        subprocess.run([PY, '-I', str(ROOT / 'gateway' / 'gateway.py'), 'event-config', 'neha', '--out', str(cfg_file)],
+                       env=self.env, check=True, capture_output=True)
+        mcp_path = json.loads(cfg_file.read_text())['managedMcpServers'][0]['url'].split(str(self.port), 1)[1]
+        tool = lambda n, a=None: json.loads(json.loads(self.req('POST', mcp_path, {'jsonrpc': '2.0', 'id': 1,
+            'method': 'tools/call', 'params': {'name': n, 'arguments': a or {}}})[2])['result']['content'][0]['text'])
+        tool('io_add_file')
+        t = json.loads((self.tmp / 'data' / 'neha' / 'workspace' / 'drop.json').read_text())['token']
+        pts = [(18.5058, 73.9007), (18.5565, 73.8919), (18.5133, 73.9447), (18.5639, 73.9086)]
+        csv = 'Name,Latitude,Longitude,Score\n' + ''.join(
+            f'Person {i},{la},{lo},{i+1}\n' for i, (la, lo) in enumerate(pts))
+        url = json.loads(self.req('POST', f'/drop/neha?t={t}', raw=csv.encode(),
+                                  headers={'X-IO-Filename': 'gps.csv'})[2])['next']
+        s, _, page = self.req('GET', url)
+        self.assertEqual(s, 200)
+        pdata = json.loads(re.search(r'<script id=data type="application/json">(.*?)</script>', page.decode(), re.S).group(1))
+        self.assertEqual(pdata['geo'], ['Latitude', 'Longitude'])
+        self.assertEqual(pdata['geoModes'], {'Latitude': 'donut', 'Longitude': 'donut'})
+        # Preview in default donut mode: every point shifted 0.5-2 km
+        s, _, d = self.req('POST', url, raw=json.dumps({'action': 'preview', 'hide': ['Name', 'Latitude', 'Longitude'],
+                           'geo_modes': {'Latitude': 'donut', 'Longitude': 'donut'}}).encode(),
+                           headers={'Content-Type': 'application/json'})
+        self.assertEqual(s, 200)
+        sh = json.loads(d)['sheets']['csv']
+        self.assertEqual(sh['donut'], ['Latitude', 'Longitude'])
+        self.assertEqual(sh['synthetic'], [])
+        for row, (la0, lo0) in zip(sh['rows'], pts):
+            la1, lo1 = float(row[1]), float(row[2])
+            dlat_m = (la1 - la0) * 111_320.0
+            dlon_m = (lo1 - lo0) * 111_320.0 * math.cos(math.radians(la0))
+            dist_m = math.hypot(dlat_m, dlon_m)
+            self.assertGreaterEqual(dist_m, 480.0)
+            self.assertLessEqual(dist_m, 2050.0)
+        # Preview in synthetic mode
+        s, _, d = self.req('POST', url, raw=json.dumps({'action': 'preview', 'hide': ['Name', 'Latitude', 'Longitude'],
+                           'geo_modes': {'Latitude': 'synthetic', 'Longitude': 'synthetic'}}).encode(),
+                           headers={'Content-Type': 'application/json'})
+        sh_syn = json.loads(d)['sheets']['csv']
+        self.assertEqual(sh_syn['synthetic'], ['Latitude', 'Longitude'])
+        self.assertEqual(sh_syn['donut'], [])
+        # Approve with donut mode, verify SQL sees donut-shifted coords and export sees real coords
+        form = 'action=approve&hide=Name&hide=Latitude&hide=Longitude&geo_mode=Latitude%3Ddonut&geo_mode=Longitude%3Ddonut'
+        self.req('POST', url, raw=form.encode(), headers={'Content-Type': 'application/x-www-form-urlencoded'})
+        ds = tool('io_files')['datasets'][0]['dataset']
+        rows = tool('io_execute', {'dataset': ds, 'sql': 'SELECT Latitude, Longitude FROM csv ORDER BY Score'})['rows']
+        self.assertNotEqual([(round(r[0], 4), round(r[1], 4)) for r in rows], pts)
+        exp = tool('io_export', {'dataset': ds, 'sql': 'SELECT Latitude, Longitude FROM csv ORDER BY Score', 'title': 'Real GPS'})
+        ws = self.tmp / 'data' / 'neha' / 'workspace'
+        xlsx = next((ws / 'exports').glob('*/*.xlsx'))
+        from openpyxl import load_workbook
+        real_rows = [(round(float(r[0]), 4), round(float(r[1]), 4))
+                     for r in list(load_workbook(xlsx).active.iter_rows(values_only=True))[1:]]
+        self.assertEqual(real_rows, pts)
+
+
 
 
 

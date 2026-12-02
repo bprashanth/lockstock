@@ -21,6 +21,11 @@ from lib.privacy_engine.pseudonymize import PseudonymMap, TOKEN_RE, normalise
 
 POLICY_VERSION = 1
 ID_HEADING = re.compile(r'\b(id|phone|mobile|aadha?r|account|ration card)\b', re.I)
+GEO_LAT_RE = re.compile(r'(^|[_\s\-])(lat|latitude)($|[_\s\-])', re.I)
+GEO_LON_RE = re.compile(r'(^|[_\s\-])(lon|lng|long|longitude)($|[_\s\-])', re.I)
+GEO_ANY_RE = re.compile(r'(^|[_\s\-])(lat|latitude|lon|lng|long|longitude|gps|coord|coordinates?)($|[_\s\-])', re.I)
+GPS_PAIR_RE = re.compile(r'^\s*(-?\d{1,2}\.\d{2,})\s*,\s*(-?\d{1,3}\.\d{2,})\s*$')
+DONUT_MIN_M, DONUT_MAX_M = 500.0, 2000.0
 MAX_ROWS = 200  # rows the model sees per query
 FULL_ROWS = 200_000  # rows a person's export or dashboard gets (the model never sees these)
 PREVIEW_ROWS = 100  # rows per sheet on the review page
@@ -78,6 +83,47 @@ def jsonable(v):
     if isinstance(v, (int, float, str, bool)):
         return v
     return str(v)
+
+
+def geo_kind(col, series):
+    """Detect whether a column holds geographic coordinates: 'lat', 'lon', 'pair' ('lat, lon'), 'coord', or None."""
+    import pandas as pd
+    vals = series.replace('', None).dropna().astype(str).str.strip()
+    vals = vals[(vals != '') & (~vals.str.lower().isin(('nan', 'none')))]
+    if vals.empty:
+        return None
+    pairs = sum(bool(GPS_PAIR_RE.match(v)) and abs(float(GPS_PAIR_RE.match(v).group(1))) <= 90
+                and abs(float(GPS_PAIR_RE.match(v).group(2))) <= 180 for v in vals.head(200))
+    if pairs >= 0.5 * min(len(vals), 200):
+        return 'pair'
+    num = pd.to_numeric(vals, errors='coerce')
+    if num.notna().mean() < 0.8:
+        return None
+    valid = num.dropna()
+    if not valid.between(-180, 180).mean() >= 0.95:
+        return None
+    c = str(col)
+    if GEO_LAT_RE.search(c) and valid.between(-90, 90).mean() >= 0.95:
+        return 'lat'
+    if GEO_LON_RE.search(c):
+        return 'lon'
+    if GEO_ANY_RE.search(c):
+        return 'coord'
+    sample = vals.head(200)
+    decimals = sum(bool(re.search(r'\.\d{4,}$', v)) for v in sample) / len(sample)
+    if decimals >= 0.8 and (vals.nunique() / len(vals)) >= 0.5:
+        return 'coord'
+    return None
+
+
+def _donut_delta(rng, lat_deg):
+    """Area-uniform random shift in the donut ring [DONUT_MIN_M, DONUT_MAX_M] metres."""
+    angle = rng.uniform(0.0, 2.0 * math.pi)
+    dist = math.sqrt(rng.uniform(DONUT_MIN_M ** 2, DONUT_MAX_M ** 2))
+    dlat = (dist * math.cos(angle)) / 111_320.0
+    cos_lat = max(math.cos(math.radians(lat_deg)), 0.1)
+    dlon = (dist * math.sin(angle)) / (111_320.0 * cos_lat)
+    return dlat, dlon
 
 
 class Workspace:
@@ -242,14 +288,17 @@ class Workspace:
             out[sheet] = rows
         return out
 
-    def approve(self, ds, columns):
-        """Record the person's choice: hidden columns become codes everywhere the model could see them."""
+    def approve(self, ds, columns, geo_modes=None):
+        """Record the person's choice: hidden columns become codes (or donut/synthetic coordinates) everywhere."""
         with self.lock:
             privacy.set(self.root, self.file_key(ds), mode='mask', columns={c: bool(v) for c, v in columns.items()})
             privacy.session_vault(self.root)  # seed every hidden cell now, so the gateway knows them all
             meta = self.meta(ds)
+            modes = {str(c): m for c, m in (geo_modes or {}).items()
+                     if m in ('donut', 'synthetic') and columns.get(str(c))}
             meta['consent'] = {'policy': POLICY_VERSION, 'fingerprint': meta['fingerprint'], 'at': now(),
-                               'hidden': sorted(c for c, v in columns.items() if v)}
+                               'hidden': sorted(c for c, v in columns.items() if v),
+                               **({'geo_modes': modes} if modes else {})}
             meta['layouts'] = {sheet: self.layout_key(frame.columns) for sheet, frame in self.sheets(ds).items()}
             self.save_meta(ds, meta)
 
@@ -273,22 +322,99 @@ class Workspace:
         return v
 
     def model_frames(self, ds, preview=None):
-        """What the model works on: hidden text columns as codes; hidden numeric columns as synthetic numbers
-        (same shape, made up, never equal to a real value), so its code runs but can't learn the real numbers.
-        preview=(hidden columns, scratch vault): the same view for choices not made yet; nothing is saved."""
+        """What the model works on: hidden text columns as codes; hidden lat/long columns as donut-shifted (0.5-2 km,
+        default) or synthetic numbers; hidden numeric measures as synthetic numbers (same shape, made up, never equal
+        to a real value).
+        preview=(hidden columns, scratch vault[, geo_modes]): the same view for choices not made yet; nothing is saved."""
         import hashlib as _h
         import random
         import pandas as pd
         path = self.root / self.file_key(ds)
         hidden = set(preview[0]) if preview else set(self.meta(ds)['consent']['hidden'])
-        out, synthetic = {}, set()
+        geo_modes = (preview[2] if preview and len(preview) > 2 and preview[2] is not None
+                     else (self.meta(ds).get('consent') or {}).get('geo_modes') or {})
+        out, synthetic, donut = {}, set(), set()
         for sheet, real in self.sheets(ds).items():
             if preview:
                 frame = privacy._code_frame(real, {str(c): str(c) in hidden for c in real.columns}, preview[1]).copy()
             else:
                 frame = privacy.masked_frame(self.root, self.file_key(ds), path, sheet).copy()
+            # 1. Handle hidden geographic coordinate columns first (default: donut 0.5-2 km; option: synthetic)
+            geo_cols = {str(c): geo_kind(c, real[c]) for c in real.columns if str(c) in hidden}
+            geo_cols = {c: k for c, k in geo_cols.items() if k}
+            handled_geo = set()
+            lat_cols = [c for c, k in geo_cols.items() if k == 'lat' and geo_modes.get(c, 'donut') == 'donut']
+            lon_cols = [c for c, k in geo_cols.items() if k == 'lon' and geo_modes.get(c, 'donut') == 'donut']
+            for lat_c, lon_c in zip(lat_cols, lon_cols):
+                lat_num = pd.to_numeric(real[lat_c].replace('', None), errors='coerce')
+                lon_num = pd.to_numeric(real[lon_c].replace('', None), errors='coerce')
+                new_lats, new_lons = [], []
+                for idx, (la, lo, rla, rlo) in enumerate(zip(lat_num, lon_num, real[lat_c], real[lon_c])):
+                    if pd.isna(la) or pd.isna(lo):
+                        new_lats.append(None if pd.isna(rla) or str(rla).strip() == '' else rla)
+                        new_lons.append(None if pd.isna(rlo) or str(rlo).strip() == '' else rlo)
+                        continue
+                    rng = random.Random(_h.sha256(f'{ds}|{sheet}|donut|{lat_c}|{lon_c}|{idx}'.encode()).hexdigest())
+                    dlat, dlon = _donut_delta(rng, float(la))
+                    new_lats.append(round(max(-90.0, min(90.0, float(la) + dlat)), 4))
+                    new_lons.append(round(max(-180.0, min(180.0, float(lo) + dlon)), 4))
+                frame[lat_c], frame[lon_c] = new_lats, new_lons
+                donut.update((lat_c, lon_c))
+                handled_geo.update((lat_c, lon_c))
+            for c, kind in geo_cols.items():
+                if c in handled_geo:
+                    continue
+                mode = geo_modes.get(c, 'donut')
+                if mode == 'donut':
+                    if kind == 'pair':
+                        shifted = []
+                        for idx, raw in enumerate(real[c]):
+                            m = GPS_PAIR_RE.match(str(raw or ''))
+                            if not m:
+                                shifted.append(None if pd.isna(raw) or str(raw).strip() == '' else raw)
+                                continue
+                            la, lo = float(m.group(1)), float(m.group(2))
+                            rng = random.Random(_h.sha256(f'{ds}|{sheet}|donut|{c}|{idx}'.encode()).hexdigest())
+                            dlat, dlon = _donut_delta(rng, la)
+                            shifted.append(f'{max(-90.0, min(90.0, la + dlat)):.4f}, {max(-180.0, min(180.0, lo + dlon)):.4f}')
+                        frame[c] = shifted
+                    else:
+                        num = pd.to_numeric(real[c].replace('', None), errors='coerce')
+                        shifted = []
+                        for idx, (v, raw) in enumerate(zip(num, real[c])):
+                            if pd.isna(v):
+                                shifted.append(None if pd.isna(raw) or str(raw).strip() == '' else raw)
+                                continue
+                            rng = random.Random(_h.sha256(f'{ds}|{sheet}|donut|{c}|{idx}'.encode()).hexdigest())
+                            dist = rng.uniform(DONUT_MIN_M, DONUT_MAX_M) * rng.choice((-1.0, 1.0))
+                            delta = dist / 111_320.0
+                            bound = 90.0 if kind == 'lat' else 180.0
+                            shifted.append(round(max(-bound, min(bound, float(v) + delta)), 4))
+                        frame[c] = shifted
+                    donut.add(c)
+                    handled_geo.add(c)
+                elif mode == 'synthetic' and kind == 'pair':
+                    pairs = [(float(m.group(1)), float(m.group(2))) for raw in real[c]
+                             for m in [GPS_PAIR_RE.match(str(raw or ''))] if m]
+                    if pairs:
+                        rng = random.Random(_h.sha256(f'{ds}|{sheet}|{c}'.encode()).hexdigest())
+                        la0, la1 = min(p[0] for p in pairs), max(p[0] for p in pairs)
+                        lo0, lo1 = min(p[1] for p in pairs), max(p[1] for p in pairs)
+                        sla, slo = (la1 - la0) or 0.5, (lo1 - lo0) or 0.5
+                        fake = []
+                        for raw in real[c]:
+                            if not GPS_PAIR_RE.match(str(raw or '')):
+                                fake.append(None if pd.isna(raw) or str(raw).strip() == '' else raw)
+                                continue
+                            fla = round(max(-90.0, min(90.0, rng.uniform(la0 - .2 * sla, la1 + .2 * sla))), 4)
+                            flo = round(max(-180.0, min(180.0, rng.uniform(lo0 - .2 * slo, lo1 + .2 * slo))), 4)
+                            fake.append(f'{fla:.4f}, {flo:.4f}')
+                        frame[c] = fake
+                        synthetic.add(c)
+                        handled_geo.add(c)
+            # 2. Hidden numeric measures (and geo columns explicitly set to 'synthetic')
             for c in real.columns:
-                if str(c) not in hidden:
+                if str(c) not in hidden or str(c) in handled_geo:
                     continue
                 # Identifier/name/place/phone columns must stay pseudonym codes (PHONE_001, PLACE_001),
                 # never synthetic numeric measures (2026-12-02: Mobile number * and 'Sahyadri Collective 02').
@@ -309,15 +435,18 @@ class Workspace:
                 span = (hi - lo) or abs(hi) or 1.0
                 lo, hi = lo - .2 * span, hi + .2 * span
                 ints = bool((num.dropna() % 1 == 0).all())
+                dec_places = 4 if str(c) in geo_cols else 2
                 taken = {str(int(v)) if ints else str(v) for v in num.dropna()}
                 fake = []
                 for v, p0, raw in zip(num, plain, vals):
                     if pd.isna(v):
                         fake.append(None if pd.isna(raw) else raw)
                         continue
-                    x = int(rng.uniform(lo, hi)) if ints else round(rng.uniform(lo, hi), 2)
+                    x = int(rng.uniform(lo, hi)) if ints else round(rng.uniform(lo, hi), dec_places)
                     while (str(int(x)) if ints else str(x)) in taken:
-                        x += 1
+                        x += 1 if ints else 0.0001
+                        if not ints:
+                            x = round(x, dec_places)
                     if pd.isna(p0):  # was text: keep its prefix and thousands separators
                         prefix = re.match(r'^\D*', str(raw)).group()
                         x = prefix + (f'{x:,}' if ',' in str(raw) else str(x))
@@ -325,15 +454,15 @@ class Workspace:
                 frame[c] = fake
                 synthetic.add(str(c))
             out[sheet] = frame
-        return out, synthetic
+        return out, synthetic, donut
 
-    def preview(self, ds, hidden, n=PREVIEW_ROWS):
+    def preview(self, ds, hidden, n=PREVIEW_ROWS, geo_modes=None):
         """The first rows of each sheet as the model would get them if these columns were hidden: the same coding,
-        synthetic numbers and text checks as the real thing, on a scratch copy of the vault that is never saved.
-        changed[i] lists the columns whose cell in row i differs from the file."""
+        donut/synthetic coordinates, synthetic numbers and text checks as the real thing, on a scratch copy of the vault
+        that is never saved. changed[i] lists the columns whose cell in row i differs from the file."""
         vault = self.vault()
         vault.path = None
-        frames, synthetic = self.model_frames(ds, preview=(hidden, vault))
+        frames, synthetic, donut = self.model_frames(ds, preview=(hidden, vault, geo_modes))
         real = self.sheets(ds)
         out = {}
         for sheet, frame in frames.items():
@@ -344,7 +473,8 @@ class Workspace:
                 changed.append([j for j, (a, b) in enumerate(zip(vals, orig))
                                 if str('' if a is None else a) != str('' if jsonable(b) is None else jsonable(b))])
             out[sheet] = {'rows': rows, 'changed': changed,
-                          'synthetic': [str(c) for c in frame.columns if str(c) in synthetic]}
+                          'synthetic': [str(c) for c in frame.columns if str(c) in synthetic],
+                          'donut': [str(c) for c in frame.columns if str(c) in donut]}
         return out
 
     def describe(self, ds, sample=5, tables=None):
@@ -356,7 +486,7 @@ class Workspace:
             meta = self.meta(ds)
             vault = self._cached('vault', None, self.vault)
             hidden = set(meta['consent']['hidden'])
-            frames, synthetic = self._cached('frames', ds, lambda: self.model_frames(ds))
+            frames, synthetic, donut = self._cached('frames', ds, lambda: self.model_frames(ds))
             positions = self.positions(ds)
             total_cols = sum(len(f.columns) for f in frames.values())
             compact = req_tables is None and (len(frames) > 3 or total_cols > 40)
@@ -372,8 +502,10 @@ class Workspace:
                     compact_cols = []
                     for c in cols:
                         col_info = {'name': c, 'excel_column': letters.get(c)}
-                        if c in hidden and c not in synthetic:
+                        if c in hidden and c not in synthetic and c not in donut:
                             col_info['coded'] = True
+                        elif c in donut:
+                            col_info['donut_geo'] = True
                         elif c in synthetic:
                             col_info['synthetic'] = True
                         compact_cols.append(col_info)
@@ -384,8 +516,10 @@ class Workspace:
                     sheets.append({
                         'sheet': sheet, 'table': tname, 'rows': len(frame),
                         'columns': [{'name': c, 'excel_column': letters.get(c),
-                                     'coded': c in hidden and c not in synthetic,
-                                     'synthetic': c in synthetic, **profile(frame[c], vault, self)} for c in cols],
+                                     'coded': c in hidden and c not in synthetic and c not in donut,
+                                     'synthetic': c in synthetic,
+                                     **({'donut_geo': True} if c in donut else {}),
+                                     **profile(frame[c], vault, self)} for c in cols],
                         'sample_rows': rows,
                     })
             out = {'dataset': ds, 'file': meta['file'], 'sheets': sheets}
@@ -445,7 +579,7 @@ class Workspace:
         import pandas as pd
         full = privacy._session_map(self.root)
         if mask:
-            frames, _ = self._cached('frames', ds, lambda: self.model_frames(ds))
+            frames, _, _ = self._cached('frames', ds, lambda: self.model_frames(ds))
         else:
             frames = self.sheets(ds)
             sql = TOKEN_RE.sub(lambda m: full.display.get(m.group(), m.group()).replace("'", "''"), sql)
@@ -582,6 +716,14 @@ td.tok{{background:var(--hibg);color:var(--hi)}}
 .card.ok h1{{color:var(--hi)}}
 #zone{{display:block;text-align:center;padding:56px 24px;border:2px dashed var(--line);border-radius:14px;cursor:pointer;margin-top:20px;background:var(--panel)}}
 #zone:hover,#zone.over{{border-color:var(--hi)}} #zone b{{color:var(--hi)}}
+#geo-pop{{position:fixed;z-index:20;background:var(--panel);border:1px solid var(--hi);border-radius:12px;padding:10px;width:320px;box-shadow:0 12px 32px rgba(0,0,0,.55);display:none}}
+#geo-pop .pop-head{{font-size:12px;color:var(--dim);margin:0 4px 8px;display:flex;justify-content:space-between}}
+#geo-pop button.opt{{display:block;width:100%;text-align:left;padding:8px 10px;margin:4px 0;border-radius:8px;border:1px solid var(--line);background:var(--bg)}}
+#geo-pop button.opt:hover{{border-color:var(--dim)}}
+#geo-pop button.opt.on{{border-color:var(--hi);background:var(--hibg)}}
+#geo-pop .opt-t{{display:block;font-size:13px;font-weight:600;color:var(--ink)}}
+#geo-pop button.opt.on .opt-t{{color:var(--hi)}}
+#geo-pop .opt-d{{display:block;font-size:11.5px;color:var(--dim);margin-top:2px;line-height:1.35}}
 </style></head><body>{body}</body></html>"""
 
 REVIEW_JS = r"""
@@ -589,20 +731,57 @@ const D = JSON.parse(document.getElementById('data').textContent);
 const $ = s => document.querySelector(s);
 const esc = t => String(t ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const hidden = new Set(D.hidden);
-let tab = 0, preview = null;
+const geoSet = new Set(D.geo || []);
+const geoModes = Object.assign({}, D.geoModes || {});
+let tab = 0, preview = null, openGeo = null;
 const letter = i => { let s = ''; i += 1; while (i) { const m = (i - 1) % 26; s = String.fromCharCode(65 + m) + s; i = (i - m - 1) / 26; } return s; };
+function closeGeo(){ openGeo = null; const pop = $('#geo-pop'); if (pop) pop.style.display = 'none'; }
+function showGeoMenu(col, anchor){
+  const pop = $('#geo-pop');
+  openGeo = col;
+  const isHid = hidden.has(col);
+  const mode = geoModes[col] || 'donut';
+  const cur = !isHid ? 'show' : mode;
+  pop.innerHTML = `<div class=pop-head><span>Location: <b>${esc(col)}</b></span><span>choose mode</span></div>`
+    + `<button type=button class="opt ${cur === 'donut' ? 'on' : ''}" data-m="donut"><span class=opt-t>Hide · Donut mask (0.5–2 km) — default</span><span class=opt-d>Shifts each point 0.5–2 km away. Hides exact addresses while keeping regional patterns usable.</span></button>`
+    + `<button type=button class="opt ${cur === 'synthetic' ? 'on' : ''}" data-m="synthetic"><span class=opt-t>Hide · Synthetic numbers</span><span class=opt-d>Made-up coordinates of the same shape. Strongest privacy for chat; real points still appear in dashboards and exports.</span></button>`
+    + `<button type=button class="opt ${cur === 'show' ? 'on' : ''}" data-m="show"><span class=opt-t>Show real coordinates</span><span class=opt-d>Sends exact lat/long to the AI model as-is.</span></button>`;
+  const r = anchor.getBoundingClientRect();
+  pop.style.display = 'block';
+  const left = Math.min(Math.max(12, r.left), window.innerWidth - 336);
+  const top = Math.min(r.bottom + 6, window.innerHeight - pop.offsetHeight - 16);
+  pop.style.left = left + 'px';
+  pop.style.top = top + 'px';
+  pop.querySelectorAll('button.opt').forEach(btn => btn.onclick = e => {
+    e.stopPropagation();
+    const m = btn.dataset.m;
+    if (m === 'show') { hidden.delete(col); }
+    else { hidden.add(col); geoModes[col] = m; }
+    closeGeo();
+    render();
+  });
+}
+document.addEventListener('click', e => { if (openGeo && !e.target.closest('#geo-pop') && !e.target.closest('thead th[data-c]')) closeGeo(); });
 function render(){
   const s = D.sheets[tab];
   $('#tabs').innerHTML = D.sheets.length > 1 ? D.sheets.map((x, i) => `<button type=button class="${i === tab ? 'on' : ''}" data-i="${i}">${esc(x.name)}</button>`).join('') : '';
-  document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => { tab = +b.dataset.i; render(); });
+  document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => { closeGeo(); tab = +b.dataset.i; render(); });
   const p = preview && preview[s.name];
   $('#mode').innerHTML = p ? '<span style="color:var(--hi)">Preview: this is what the AI model sees</span>'
-                           : '<span class=dim>Click a column to hide it from the AI model, or to show it again</span>';
+                           : '<span class=dim>Click a column to hide or show it (location columns offer Donut vs Synthetic)</span>';
   const cls = c => hidden.has(c) ? 'hid' : '';
   let h = '<table><thead><tr class=letters><th class=rn></th>' + s.columns.map((c, i) => `<th class="col ${cls(c)}" data-c="${i}">${letter(i)}</th>`).join('') + '</tr>';
   h += '<tr class=names><th class=rn></th>' + s.columns.map((c, i) => {
-    const why = hidden.has(c) ? (s.why[c] ? 'hidden: ' + s.why[c] : 'hidden: you chose this') : '';
-    return `<th class="${cls(c)}" data-c="${i}" title="${esc((why ? why + '. ' : '') + (hidden.has(c) ? 'Click to show this column to the AI model' : 'Click to hide this column from the AI model'))}">${esc(c)}${why && !p ? `<span class=why>${esc(why)}</span>` : ''}</th>`;
+    const isGeo = geoSet.has(c);
+    const gmode = geoModes[c] || 'donut';
+    let why = '';
+    if (hidden.has(c)) {
+      why = isGeo ? (gmode === 'donut' ? 'hidden · donut (0.5–2 km) ▾' : 'hidden · synthetic ▾')
+                  : (s.why[c] ? 'hidden: ' + s.why[c] : 'hidden: you chose this');
+    } else if (isGeo) {
+      why = 'location · click for options ▾';
+    }
+    return `<th class="${cls(c)}" data-c="${i}" title="${esc((why ? why + '. ' : '') + (isGeo ? 'Click to choose Donut mask, Synthetic numbers, or Show real coordinates' : (hidden.has(c) ? 'Click to show this column to the AI model' : 'Click to hide this column from the AI model')))}">${esc(c)}${why && !p ? `<span class=why>${esc(why)}</span>` : ''}</th>`;
   }).join('') + '</tr></thead><tbody>';
   const rows = p ? p.rows : s.rows;
   rows.forEach((row, ri) => {
@@ -613,24 +792,33 @@ function render(){
     }).join('') + '</tr>';
   });
   $('#grid').innerHTML = h + '</tbody></table>';
-  if (!p) document.querySelectorAll('thead th[data-c]').forEach(el => el.onclick = () => {
+  if (!p) document.querySelectorAll('thead th[data-c]').forEach(el => el.onclick = e => {
+    e.stopPropagation();
     const c = s.columns[+el.dataset.c];
+    if (geoSet.has(c)) {
+      if (openGeo === c) closeGeo();
+      else showGeoMenu(c, el);
+      return;
+    }
+    closeGeo();
     hidden.has(c) ? hidden.delete(c) : hidden.add(c);
     render();
   });
   const here = s.columns.filter(c => hidden.has(c)).length;
   const shown = rows.length < s.total ? `Showing the first ${rows.length} of ${s.total} rows. ` : `${s.total} rows. `;
+  const don = p && p.donut && p.donut.length ? ` Location columns (${p.donut.map(esc).join(', ')}) are donut-shifted 0.5–2 km so exact addresses stay private while regional patterns remain usable.` : '';
   const syn = p && p.synthetic.length ? ` Hidden number columns (${p.synthetic.map(esc).join(', ')}) get made-up numbers of the same shape, so the model can write code but not learn them.` : '';
   $('#note').innerHTML = esc(shown) + (p
-    ? 'Orange cells are codes the AI model gets instead of your values; you\'ll see your real values in Claude\'s answers.' + syn
+    ? 'Orange cells are codes/masked values the AI model gets instead of your values; you\'ll see your real values in Claude\'s answers.' + don + syn
     : `<b>${here}</b> of ${s.columns.length} columns hidden on this sheet` + (hidden.size > here ? ` (${hidden.size} in the file; a column hidden on one sheet is hidden on every sheet that has it)` : '') + `. IO keeps your whole file; the AI model (an outside company) sees column names, the other columns, and codes such as <code>NAME_001</code> for the hidden ones.`);
   $('#preview').style.display = p ? 'none' : '';
   $('#back').style.display = p ? '' : 'none';
 }
 $('#preview').onclick = async () => {
+  closeGeo();
   const b = $('#preview'); b.disabled = true; b.textContent = 'Coding…';
   try {
-    const r = await fetch(location.href, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({action: 'preview', hide: [...hidden]})});
+    const r = await fetch(location.href, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({action: 'preview', hide: [...hidden], geo_modes: geoModes})});
     const j = await r.json();
     if (!r.ok) throw new Error(j.error || 'Preview failed');
     preview = j.sheets;
@@ -639,29 +827,39 @@ $('#preview').onclick = async () => {
 };
 $('#back').onclick = () => { preview = null; render(); };
 $('#form').onsubmit = e => {
+  closeGeo();
   const go = e.submitter && e.submitter.value === 'approve';
   document.querySelectorAll('#bar button').forEach(b => b.disabled = true);
   if (go) { const k = document.createElement('input'); k.type = 'hidden'; k.name = 'action'; k.value = 'approve'; $('#form').appendChild(k);
             $('#note').textContent = 'Coding your file. This can take a little while for a big file; keep this tab open.'; }
-  $('#hide').innerHTML = [...hidden].map(c => `<input type=hidden name=hide value="${esc(c)}">`).join('');
+  const hInputs = [...hidden].map(c => `<input type=hidden name=hide value="${esc(c)}">`).join('');
+  const gInputs = [...hidden].filter(c => geoSet.has(c)).map(c => `<input type=hidden name=geo_mode value="${esc(c + '=' + (geoModes[c] || 'donut'))}">`).join('');
+  $('#hide').innerHTML = hInputs + gInputs;
 };
 render();
 """
 
 
 def consent_page(ws, ds, token, sugg, n=PREVIEW_ROWS):
-    """The file as a grid, like a spreadsheet. The suggested columns start hidden; a click on a column flips it."""
+    """The file as a grid, like a spreadsheet. Suggested columns start hidden; location columns default to donut
+    masking (0.5-2 km) and open a Donut vs Synthetic picker on click."""
     meta = ws.meta(ds)
     sheets = []
+    geo_cols = set()
     for sheet, frame in ws.sheets(ds).items():
         rows = sugg.get(sheet, [])
+        for c in frame.columns:
+            if geo_kind(c, frame[c]):
+                geo_cols.add(str(c))
         sheets.append({'name': sheet, 'columns': [str(c) for c in frame.columns], 'total': len(frame),
                        'rows': [[jsonable(v) for v in r] for r in frame.head(n).itertuples(index=False)],
                        'why': {r['column']: r['reason'].lower() for r in rows if r['mask']}})
-    hidden = sorted({r['column'] for rows in sugg.values() for r in rows if r['mask']})
-    data = json.dumps({'sheets': sheets, 'hidden': hidden}, ensure_ascii=False).replace('<', '\\u003c')
+    hidden = sorted({r['column'] for rows in sugg.values() for r in rows if r['mask']} | geo_cols)
+    geo_modes = {c: 'donut' for c in sorted(geo_cols)}
+    data = json.dumps({'sheets': sheets, 'hidden': hidden, 'geo': sorted(geo_cols), 'geoModes': geo_modes},
+                      ensure_ascii=False).replace('<', '\\u003c')
     body = f"""<div id=top><span class=file>{html.escape(meta['file'])}</span><div id=tabs></div><span id=mode></span></div>
-<div id=grid></div>
+<div id=grid></div><div id=geo-pop></div>
 <form id=form method=post><div id=bar><span id=note class="note dim"></span><span id=hide></span>
 <button type=button id=preview>Preview</button><button type=button id=back style="display:none">Back</button>
 <button name=action value=cancel>Cancel</button><button class=go name=action value=approve>Share with codes</button></div></form>
@@ -820,13 +1018,21 @@ def handle_public(gw, h, path):
                     body = json.loads(raw or '{}')
                     cols = {r['column'] for rows in ws.suggestions(parts[2]).values() for r in rows}
                     hide = [c for c in body.get('hide', []) if c in cols]
-                    return send_json(h, 200, {'sheets': ws.preview(parts[2], hide)})
+                    gmodes = {c: m for c, m in (body.get('geo_modes') or {}).items()
+                              if c in cols and m in ('donut', 'synthetic')}
+                    return send_json(h, 200, {'sheets': ws.preview(parts[2], hide, geo_modes=gmodes)})
                 form = parse_qs(raw)
                 if (form.get('action') or [''])[0] != 'approve':
                     return send_html(h, 200, done_page('Nothing was shared.', queue=True))
                 hide = set(form.get('hide', []))
                 cols = {r['column']: (r['column'] in hide) for rows in ws.suggestions(parts[2]).values() for r in rows}
-                ws.approve(parts[2], cols)
+                gmodes = {}
+                for item in form.get('geo_mode', []):
+                    if '=' in item:
+                        c, m = item.rsplit('=', 1)
+                        if c in cols and m in ('donut', 'synthetic'):
+                            gmodes[c] = m
+                ws.approve(parts[2], cols, geo_modes=gmodes)
                 return send_html(h, 200, done_page('Shared with codes. Go back to Claude and say "done".', queue=True))
             if ws.approved(parts[2]):
                 return send_html(h, 200, done_page('Already approved.', queue=True))
@@ -1014,7 +1220,7 @@ def api(gw, user, method, parts, raw, base_url, filename='file.xlsx', tables=Non
         hint = ''
         if len(parts) == 3 and parts[0] == 'datasets' and parts[2] == 'query':
             try:
-                frames, _ = ws._cached('frames', parts[1], lambda: ws.model_frames(parts[1]))
+                frames, _, _ = ws._cached('frames', parts[1], lambda: ws.model_frames(parts[1]))
                 tmap = {table_name(s): [str(c) for c in f.columns] for s, f in frames.items()}
                 if ename == 'CatalogException' or 'does not exist' in raw_msg.lower():
                     tok = TOKEN_RE.search(raw_msg)
