@@ -257,7 +257,8 @@ class Workspace:
         return privacy.active_vault(self.root, privacy._session_map(self.root))
 
     def mask_value(self, v, vault):
-        """A value going to the model: known private values become their codes."""
+        """A value going to the model: known private values become their codes (exact + hard validators only,
+        never fuzzy matching on structured database cells or schema)."""
         if v is None or isinstance(v, bool):
             return v
         text = str(int(v)) if isinstance(v, float) and v.is_integer() else str(v)
@@ -267,7 +268,7 @@ class Workspace:
         if code:
             return code
         if isinstance(v, str):
-            masked, _ = privacy._redact(v, vault, lambda s: [])
+            masked, _ = privacy._redact(v, vault, lambda s: [], fuzzy=False)
             return masked
         return v
 
@@ -289,11 +290,18 @@ class Workspace:
             for c in real.columns:
                 if str(c) not in hidden:
                     continue
+                # Identifier/name/place/phone columns must stay pseudonym codes (PHONE_001, PLACE_001),
+                # never synthetic numeric measures (2026-12-02: Mobile number * and 'Sahyadri Collective 02').
+                if ID_HEADING.search(str(c)) or privacy._class(str(c)) != 'value':
+                    continue
                 vals = real[c].replace('', None)
                 plain = pd.to_numeric(vals, errors='coerce')
-                # "Rs 4,210" is a number in text: parse it, and write the synthetic value back in the same shape.
-                num = pd.to_numeric(vals.astype(str).str.replace(r'[^0-9.\-]', '', regex=True).replace('', None),
-                                    errors='coerce').where(vals.notna())
+                # Only treat genuine numeric/currency cells ("Rs 4,210", "₹12,000", "92.5%") as numeric,
+                # never arbitrary text that happens to contain trailing digits ("Org 02").
+                svals = vals.astype(str).str.strip()
+                is_num_text = svals.str.match(r'^(?:(?:Rs\.?|INR|USD|EUR|GBP|[$₹€£])\s*)?[+-]?\d[\d,]*(?:\.\d+)?\s*%?$', case=False, na=False)
+                cleaned = svals.where(is_num_text).str.replace(r'[^0-9.\-]', '', regex=True).replace('', None)
+                num = pd.to_numeric(cleaned, errors='coerce').where(vals.notna())
                 if not vals.notna().sum() or num.notna().sum() < .9 * vals.notna().sum():
                     continue
                 rng = random.Random(_h.sha256(f'{ds}|{sheet}|{c}'.encode()).hexdigest())
@@ -339,33 +347,90 @@ class Workspace:
                           'synthetic': [str(c) for c in frame.columns if str(c) in synthetic]}
         return out
 
-    def describe(self, ds, sample=5):
-        """What the model may see: sheets, columns, which are coded, row counts and a few masked rows."""
-        meta = self.meta(ds)
-        vault = self._cached('vault', None, self.vault)
-        hidden = set(meta['consent']['hidden'])
-        sheets = []
-        frames, synthetic = self._cached('frames', ds, lambda: self.model_frames(ds))
-        positions = self.positions(ds)
-        for sheet, frame in frames.items():
-            cols = [str(c) for c in frame.columns]
-            letters = positions[sheet][1]
-            rows = [[self.mask_value(jsonable(v), vault) for v in row] for row in frame.head(sample).itertuples(index=False)]
-            sheets.append({'sheet': sheet, 'table': table_name(sheet), 'rows': len(frame),
-                           'columns': [{'name': c, 'excel_column': letters.get(c), 'coded': c in hidden and c not in synthetic,
-                                        'synthetic': c in synthetic, **profile(frame[c], vault, self)} for c in cols],
-                           'sample_rows': rows})
-        return {'dataset': ds, 'file': meta['file'], 'sheets': sheets,
-                'note': 'Coded columns hold codes (NAME_001...): use them as-is in SQL and in pages. Synthetic columns '
-                        'hold made-up numbers of the right shape: build and test with them, but never report them as '
-                        'facts; to show real results, use io_export or an io_publish page, which run on the real '
-                        'numbers. Each column lists '
-                        'how many cells are numbers, text and empty; where numbers and text mix (text_examples), '
-                        'clean the text before calculating or those cells will drop out. Columns with few distinct values list '
-                        'them with counts (values), and number columns give min and max: use these instead of a query '
-                        'per column. Every table also has a _row column: the '
-                        'row number in the spreadsheet. To cite a cell, put the column\'s excel_column before it (E and '
-                        '_row 15 is E15). Blank and title rows are not in the tables, so never count rows yourself.'}
+    def describe(self, ds, sample=5, tables=None):
+        """What the model may see: sheets, tables, columns, row counts and (for small workbooks or requested tables)
+        column profiles and sample rows. Cached per (dataset, tables, sample) until vault/consent changes."""
+        req_tables = tuple(sorted({str(t).strip().lower() for t in (tables or []) if str(t).strip()})) or None
+
+        def build():
+            meta = self.meta(ds)
+            vault = self._cached('vault', None, self.vault)
+            hidden = set(meta['consent']['hidden'])
+            frames, synthetic = self._cached('frames', ds, lambda: self.model_frames(ds))
+            positions = self.positions(ds)
+            total_cols = sum(len(f.columns) for f in frames.values())
+            compact = req_tables is None and (len(frames) > 3 or total_cols > 40)
+            sheets = []
+            available = [table_name(s) for s in frames]
+            for sheet, frame in frames.items():
+                tname = table_name(sheet)
+                if req_tables is not None and tname.lower() not in req_tables and sheet.strip().lower() not in req_tables:
+                    continue
+                cols = [str(c) for c in frame.columns]
+                letters = positions[sheet][1]
+                if compact:
+                    compact_cols = []
+                    for c in cols:
+                        col_info = {'name': c, 'excel_column': letters.get(c)}
+                        if c in hidden and c not in synthetic:
+                            col_info['coded'] = True
+                        elif c in synthetic:
+                            col_info['synthetic'] = True
+                        compact_cols.append(col_info)
+                    sheets.append({'sheet': sheet, 'table': tname, 'rows': len(frame), 'columns': compact_cols})
+                else:
+                    rows = [[self.mask_value(jsonable(v), vault) for v in row]
+                            for row in frame.head(sample).itertuples(index=False)]
+                    sheets.append({
+                        'sheet': sheet, 'table': tname, 'rows': len(frame),
+                        'columns': [{'name': c, 'excel_column': letters.get(c),
+                                     'coded': c in hidden and c not in synthetic,
+                                     'synthetic': c in synthetic, **profile(frame[c], vault, self)} for c in cols],
+                        'sample_rows': rows,
+                    })
+            out = {'dataset': ds, 'file': meta['file'], 'sheets': sheets}
+            if compact:
+                out['summary_only'] = True
+                out['note'] = (
+                    f'This workbook has {len(frames)} sheets, so column profiles and sample rows are omitted to keep '
+                    'this catalog compact. Call io_read with tables=["table_name", ...] to inspect column profiles '
+                    'and sample rows for the specific sheet(s) you need, or query any table directly with io_execute. '
+                    'Coded columns hold codes (NAME_001...): use them as-is in SQL and in pages. Synthetic columns '
+                    'hold made-up numbers of the right shape; for real numbers use io_export or io_publish. '
+                    'Every table also has a _row column for spreadsheet row citations.'
+                )
+            else:
+                if req_tables is not None and not sheets:
+                    out['available_tables'] = available
+                out['note'] = (
+                    'Coded columns hold codes (NAME_001...): use them as-is in SQL and in pages. Synthetic columns '
+                    'hold made-up numbers of the right shape: build and test with them, but never report them as '
+                    'facts; to show real results, use io_export or an io_publish page, which run on the real '
+                    'numbers. Each column lists '
+                    'how many cells are numbers, text and empty; where numbers and text mix (text_examples), '
+                    'clean the text before calculating or those cells will drop out. Columns with few distinct values list '
+                    'them with counts (values), and number columns give min and max: use these instead of a query '
+                    'per column. Every table also has a _row column: the '
+                    'row number in the spreadsheet. To cite a cell, put the column\'s excel_column before it (E and '
+                    '_row 15 is E15). Blank and title rows are not in the tables, so never count rows yourself.'
+                )
+            return out
+
+        return self._cached(('describe', req_tables, sample), ds, build)
+
+    @staticmethod
+    def _is_catalog_query(sql, user_tables):
+        """True when a query only inspects DuckDB catalog metadata (information_schema / duckdb_tables / SHOW / DESCRIBE)
+        and does not reference any user data table."""
+        stripped = re.sub(r"'[^']*'", "''", sql)
+        catalog = bool(re.search(r'\b(information_schema|duckdb_tables|duckdb_columns|duckdb_views)\b', stripped, re.I)
+                       or re.match(r'^\s*(SHOW|DESCRIBE|DESC)\b', stripped, re.I))
+        if not catalog:
+            return False
+        if re.match(r'^\s*(SHOW|DESCRIBE|DESC)\b', stripped, re.I):
+            return True
+        low = stripped.lower()
+        return not any(re.search(rf'\b(from|join)\s+"?{re.escape(t)}"?\b', low) for t in user_tables)
 
     # ---------- private queries ----------
     def query(self, ds, sql, mask=True, limit=MAX_ROWS):
@@ -415,7 +480,9 @@ class Workspace:
             con.close()
         more = len(rows) > limit
         rows = [[jsonable(v) for v in r] for r in rows[:limit]]
-        if mask:  # belt and braces: anything still matching a known value is coded (the gateway checks again)
+        user_tables = [table_name(s) for s in frames]
+        if mask and not self._is_catalog_query(sql, user_tables):
+            # belt and braces: anything still matching a known value is coded (exact only, never catalog metadata)
             vault = self._cached('vault', None, self.vault)
             rows = [[self.mask_value(v, vault) for v in r] for r in rows]
         return {'columns': cols, 'rows': rows, 'truncated': more}
@@ -891,11 +958,14 @@ def handle_api(gw, h, user, path, base_url):
     n = int(h.headers.get('Content-Length', '0') or 0)
     raw = h.rfile.read(n) if n else b''
     parts = path.strip('/').split('/')[1:]
-    code, obj = api(gw, user, h.command, parts, raw, base_url, filename=h.headers.get('X-IO-Filename', 'file.xlsx'))
+    qs = parse_qs(h.path.split('?', 1)[1]) if '?' in h.path else {}
+    tables = [t for v in qs.get('tables', []) for t in v.split(',') if t.strip()] or None
+    code, obj = api(gw, user, h.command, parts, raw, base_url,
+                    filename=h.headers.get('X-IO-Filename', 'file.xlsx'), tables=tables)
     return send_json(h, code, obj)
 
 
-def api(gw, user, method, parts, raw, base_url, filename='file.xlsx'):
+def api(gw, user, method, parts, raw, base_url, filename='file.xlsx', tables=None):
     """The IO calls behind both MCPs (local and hosted). Returns (status, object). Keys starting with _ hold real
     secret links and are for the person's computer only."""
     ws = gw.workspace(user)
@@ -903,15 +973,15 @@ def api(gw, user, method, parts, raw, base_url, filename='file.xlsx'):
         if parts == ['datasets'] and method == 'POST':
             return 200, status(ws, ws.add(filename, raw), user, base_url)
         if parts == ['datasets'] and method == 'GET':
-            return 200, {'datasets': [{k: v for k, v in status(ws, ds, user, base_url).items()
+            return 200, {'datasets': [{k: v for k, v in status(ws, ds, user, base_url, include_schema=False).items()
                                        if k in ('dataset', 'file', 'approved', 'review_link', '_url')}
                                       for ds in ws.datasets()]}
         if len(parts) == 2 and parts[0] == 'datasets' and method == 'GET':
-            return 200, status(ws, parts[1], user, base_url)
+            return 200, status(ws, parts[1], user, base_url, include_schema=True, tables=tables)
         body = json.loads(raw or b'{}')
         if len(parts) == 3 and parts[0] == 'datasets' and parts[2] == 'query':
             if not ws.approved(parts[1]):
-                return 403, status(ws, parts[1], user, base_url)
+                return 403, status(ws, parts[1], user, base_url, include_schema=False)
             return 200, ws.query(parts[1], str(body.get('sql', '')))
         if parts == ['minis']:
             slug, v, token = ws.publish(str(body.get('title', 'Mini')), str(body.get('html', '')), body.get('datasets') or [])
@@ -922,7 +992,7 @@ def api(gw, user, method, parts, raw, base_url, filename='file.xlsx'):
         if parts == ['exports']:
             ds = str(body.get('dataset', ''))
             if not ws.approved(ds):
-                return 403, status(ws, ds, user, base_url)
+                return 403, status(ws, ds, user, base_url, include_schema=False)
             token, name, nrows = ws.export(ds, str(body.get('sql', '')), str(body.get('title', 'Export')))
             url = f'{base_url}/x/{user}/{token}/{quote(name)}'
             return 200, {'link': ws.link_code(url), '_url': url, 'rows': nrows,
@@ -934,19 +1004,44 @@ def api(gw, user, method, parts, raw, base_url, filename='file.xlsx'):
         return 403, {'error': str(e)}
     except KeyError:
         return 404, {'error': 'Unknown dataset'}
-    except Exception as e:  # SQL errors are shown to the model coded, like everything else
-        msg = str(e).split('\n')[0][:300]
+    except Exception as e:  # SQL errors are shown to the model with helpful schema hints (never masked metadata)
+        raw_msg = str(e).split('\n')[0][:300]
+        ename = type(e).__name__
         try:
-            msg = ws.mask_value(msg, ws.vault())
+            msg = ws.mask_value(raw_msg, ws._cached('vault', None, ws.vault))
         except Exception:
             msg = 'Query failed'
-        return 400, {'error': type(e).__name__ + ': ' + msg}
+        hint = ''
+        if len(parts) == 3 and parts[0] == 'datasets' and parts[2] == 'query':
+            try:
+                frames, _ = ws._cached('frames', parts[1], lambda: ws.model_frames(parts[1]))
+                tmap = {table_name(s): [str(c) for c in f.columns] for s, f in frames.items()}
+                if ename == 'CatalogException' or 'does not exist' in raw_msg.lower():
+                    tok = TOKEN_RE.search(raw_msg)
+                    if tok:
+                        hint += f' Note: {tok.group()} is a privacy code, not a table name.'
+                    hint += ' Available tables: ' + ', '.join(sorted(tmap)) + '.'
+                elif ename == 'BinderException' or 'not found in FROM clause' in raw_msg:
+                    sql_text = ''
+                    try:
+                        sql_text = str(json.loads(raw or b'{}').get('sql', '')).lower()
+                    except ValueError:
+                        pass
+                    matched = [t for t in sorted(tmap) if re.search(rf'\b{re.escape(t)}\b', sql_text)]
+                    if matched:
+                        parts_h = [f'{t} ({", ".join(tmap[t][:35])})' for t in matched[:3]]
+                        hint += ' Available columns: ' + '; '.join(parts_h) + '.'
+            except Exception:
+                pass
+        return 400, {'error': ename + ': ' + msg + hint}
     return 404, {'error': 'Unknown call'}
 
 
-def status(ws, ds, user, base_url):
+def status(ws, ds, user, base_url, include_schema=True, tables=None):
     meta = ws.meta(ds)
     if ws.approved(ds):
-        return {'dataset': ds, 'file': meta['file'], 'approved': True, **ws.describe(ds)}
+        if not include_schema:
+            return {'dataset': ds, 'file': meta['file'], 'approved': True}
+        return {'dataset': ds, 'file': meta['file'], 'approved': True, **ws.describe(ds, tables=tables)}
     url = f"{base_url}/consent/{user}/{ds}?t={meta['token']}"
     return {'dataset': ds, 'file': meta['file'], 'approved': False, 'review_link': ws.link_code(url), '_url': url}

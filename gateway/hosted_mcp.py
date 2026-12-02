@@ -6,8 +6,13 @@ same IO calls. The URL carries the person's MCP secret (Desktop sends no credent
 a helper script on the computer, which is what this avoids).
 """
 import json
+import threading
 
 import ioservice
+
+_FAIL_LOCK = threading.Lock()
+_CONSECUTIVE_FAILS = {}  # (user, dataset) -> (error_sig, count)
+LOOP_THRESHOLD = 3
 
 TOOLS = [
     {'name': 'io_add_file',
@@ -24,9 +29,15 @@ TOOLS = [
                     'already. Then call io_read with the dataset id.',
      'inputSchema': {'type': 'object', 'properties': {}}},
     {'name': 'io_read',
-     'description': 'Sheets, tables, columns (with counts of numbers, text and blanks) and sample rows of a shared '
-                    'dataset. Hidden columns hold codes such as NAME_001.',
-     'inputSchema': {'type': 'object', 'properties': {'dataset': {'type': 'string'}}, 'required': ['dataset']}},
+     'description': 'Sheets, tables, columns and (for small workbooks or requested tables) column profiles and sample '
+                    'rows of a shared dataset. For multi-sheet workbooks, call with just dataset first for a compact '
+                    'catalog, then pass tables=["table_name", ...] for profiles and sample rows of the sheets you need. '
+                    'Hidden columns hold codes such as NAME_001.',
+     'inputSchema': {'type': 'object',
+                     'properties': {'dataset': {'type': 'string'},
+                                    'tables': {'type': 'array', 'items': {'type': 'string'},
+                                               'description': 'Optional list of table names to inspect in detail.'}},
+                     'required': ['dataset']}},
     {'name': 'io_execute',
      'description': 'Run one read-only DuckDB SELECT on a dataset inside IO. Each sheet is a table (names from '
                     'io_read); quote column names with double quotes. Hidden columns hold codes; use codes as written '
@@ -71,18 +82,44 @@ def private(obj):
     return obj
 
 
+def _track_loop(user, ds, obj):
+    """3-strike circuit breaker for repeated identical io_execute failures."""
+    key = (user, ds)
+    err = obj.get('error') if isinstance(obj, dict) else None
+    with _FAIL_LOCK:
+        if not err:
+            _CONSECUTIVE_FAILS.pop(key, None)
+            return obj
+        sig = err.split('Available tables:')[0].split('Available columns:')[0].strip()[:140]
+        prev_sig, count = _CONSECUTIVE_FAILS.get(key, ('', 0))
+        count = count + 1 if sig == prev_sig else 1
+        _CONSECUTIVE_FAILS[key] = (sig, count)
+    if count >= LOOP_THRESHOLD:
+        return {**obj, 'error': err + (
+            f' LOOP DETECTED (repeated {count} times): Stop retrying this broken query. '
+            'Use only exact table/column names from the list above, or answer the user now with the data you already have.'
+        )}
+    return obj
+
+
 def call(gw, user, name, args, base_url):
-    a = lambda *parts, method='GET', body=None: ioservice.api(
-        gw, user, method, list(parts), json.dumps(body).encode() if body is not None else b'', base_url)[1]
+    a = lambda *parts, method='GET', body=None, tables=None: ioservice.api(
+        gw, user, method, list(parts), json.dumps(body).encode() if body is not None else b'', base_url,
+        tables=tables)[1]
     if name == 'io_add_file':
         out = a('drop')
         return {**out, 'note': 'Give the person this link code exactly as written. After they say done, call io_files.'}
     if name == 'io_files':
         return a('datasets')
     if name == 'io_read':
-        return a('datasets', str(args.get('dataset', '')))
+        tables = args.get('tables')
+        if isinstance(tables, str):
+            tables = [tables]
+        return a('datasets', str(args.get('dataset', '')), tables=tables)
     if name == 'io_execute':
-        return a('datasets', str(args.get('dataset', '')), 'query', method='POST', body={'sql': args.get('sql', '')})
+        ds = str(args.get('dataset', ''))
+        res = a('datasets', ds, 'query', method='POST', body={'sql': args.get('sql', '')})
+        return _track_loop(user, ds, res)
     if name == 'io_publish':
         return a('minis', method='POST', body={'title': args.get('title', 'Mini'), 'html': args.get('html', ''),
                                                'datasets': args.get('datasets') or []})
@@ -91,9 +128,11 @@ def call(gw, user, name, args, base_url):
     return {'error': 'Unknown tool'}
 
 
-def rpc(gw, user, msg, base_url):
+def rpc(gw, user, msg, base_url, meta=None):
     """One JSON-RPC message. Returns the response object, or None for a notification."""
     mid, method = msg.get('id'), msg.get('method')
+    if meta is not None and method:
+        meta['rpc_method'] = method
     if mid is None:
         return None
     if method == 'initialize':
@@ -104,12 +143,26 @@ def rpc(gw, user, msg, base_url):
         result = {'tools': TOOLS}
     elif method == 'tools/call':
         p = msg.get('params') or {}
+        tname = p.get('name')
+        if meta is not None and tname:
+            meta['tool'] = tname
         try:
-            obj = private(call(gw, user, p.get('name'), p.get('arguments') or {}, base_url))
+            obj = private(call(gw, user, tname, p.get('arguments') or {}, base_url))
         except Exception as e:  # never echo file contents
             obj = {'error': type(e).__name__}
-        result = {'content': [{'type': 'text', 'text': json.dumps(obj, ensure_ascii=False, indent=1)}],
-                  'isError': bool(isinstance(obj, dict) and obj.get('error'))}
+        text = json.dumps(obj, ensure_ascii=False, separators=(',', ':')) if (isinstance(obj, dict) and obj.get('summary_only')) else json.dumps(obj, ensure_ascii=False, indent=1)
+        is_err = bool(isinstance(obj, dict) and obj.get('error'))
+        if meta is not None:
+            meta['is_error'] = is_err
+            if is_err:
+                meta['error_kind'] = str(obj.get('error', '')).split(':', 1)[0][:40]
+        # Certify IO-produced tool results so ccproxy passes them through verbatim when Desktop echoes them back.
+        try:
+            gw.proxy(user).certify_tool_result(text)
+        except Exception:
+            pass
+        result = {'content': [{'type': 'text', 'text': text}],
+                  'isError': is_err}
     elif method == 'ping':
         result = {}
     else:
@@ -123,20 +176,23 @@ def handle(gw, h, user, base_url):
         h.send_header('Allow', 'POST')
         h.send_header('Content-Length', '0')
         h.end_headers()
-        return
+        return {'rpc_method': h.command}
     n = int(h.headers.get('Content-Length', '0') or 0)
     try:
         msg = json.loads(h.rfile.read(n) or b'null')
     except ValueError:
-        return ioservice.send_json(h, 400, {'jsonrpc': '2.0', 'id': None,
-                                            'error': {'code': -32700, 'message': 'Parse error'}})
+        ioservice.send_json(h, 400, {'jsonrpc': '2.0', 'id': None,
+                                     'error': {'code': -32700, 'message': 'Parse error'}})
+        return {'is_error': True, 'error_kind': 'ParseError'}
+    meta = {}
     if isinstance(msg, list):
-        out = [r for r in (rpc(gw, user, m, base_url) for m in msg if isinstance(m, dict)) if r]
+        out = [r for r in (rpc(gw, user, m, base_url, meta) for m in msg if isinstance(m, dict)) if r]
     else:
-        out = rpc(gw, user, msg, base_url) if isinstance(msg, dict) else None
+        out = rpc(gw, user, msg, base_url, meta) if isinstance(msg, dict) else None
     if not out:
         h.send_response(202)
         h.send_header('Content-Length', '0')
         h.end_headers()
-        return
-    return ioservice.send_json(h, 200, out)
+        return meta
+    ioservice.send_json(h, 200, out)
+    return meta

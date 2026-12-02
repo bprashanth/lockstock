@@ -19,6 +19,7 @@ from pathlib import Path
 import secrets
 import sys
 import threading
+import time
 from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -330,6 +331,13 @@ class UsageTap:
     def flush(self):
         return self.raw.flush()
 
+    def close(self):
+        return self.raw.close()
+
+    @property
+    def closed(self):
+        return getattr(self.raw, 'closed', False)
+
     def harvest(self):
         text = self.buf.decode('utf-8', 'replace')
         for chunk in text.replace('\r\n', '\n').split('\n'):
@@ -395,42 +403,44 @@ class Gateway:
         h.wfile.write(data)
 
     def handle(self, h):
+        t0 = time.monotonic()
         path = urlsplit(h.path).path.rstrip('/') or '/'
         entry = {'time': now(), 'method': h.command, 'path': path,
                  'ua': h.headers.get('User-Agent', '')[:80], 'beta': h.headers.get('anthropic-beta', '')}
+        ms = lambda: int((time.monotonic() - t0) * 1000)
         if path == '/health':
             return self.send(h, 200, {'ok': True})
         if path.startswith('/mcp/') and path.count('/') == 2:  # the hosted MCP; the secret in the URL is the credential
             who = self.keys.by_mcp(path.split('/')[2])
             if not who:
-                self.log(None, {**entry, 'path': '/mcp', 'status': 401})
+                self.log(None, {**entry, 'path': '/mcp', 'status': 401, 'duration_ms': ms()})
                 return self.send(h, 401, {'error': 'Unknown MCP link'})
             (DATA / who['user'] / 'workspace').mkdir(parents=True, exist_ok=True, mode=0o700)
-            hosted_mcp.handle(self, h, who['user'], PUBLIC_URL)
-            return self.log(who['user'], {**entry, 'path': '/mcp', 'status': 'mcp'})
+            mcp_meta = hosted_mcp.handle(self, h, who['user'], PUBLIC_URL) or {}
+            return self.log(who['user'], {**entry, 'path': '/mcp', 'status': 'mcp', 'duration_ms': ms(), **mcp_meta})
         if path.split('/')[1:2] and path.split('/')[1] in ('consent', 'm', 'x', 'drop'):
             if ioservice.handle_public(self, h, path):
-                return self.log(None, {**entry, 'path': '/' + path.split('/')[1], 'status': 'public'})
+                return self.log(None, {**entry, 'path': '/' + path.split('/')[1], 'status': 'public', 'duration_ms': ms()})
         auth = h.headers.get('Authorization', '')
         key = auth[7:].strip() if auth.lower().startswith('bearer ') else h.headers.get('x-api-key', '').strip()
         who = self.keys.lookup(key)
         if not who:
-            entry['status'] = 401
+            entry.update(status=401, duration_ms=ms())
             self.log(None, entry)
             return self.send(h, 401, {'type': 'error', 'error': {'type': 'authentication_error',
                                                                  'message': 'Unknown IO key'}})
         user = who['user']
         if path.startswith('/io/'):
             ioservice.handle_api(self, h, user, path, PUBLIC_URL)
-            return self.log(user, {**entry, 'status': 'io'})
+            return self.log(user, {**entry, 'status': 'io', 'duration_ms': ms()})
         if path == '/v1/models':
-            entry['status'] = 200
+            entry.update(status=200, duration_ms=ms())
             self.log(user, entry)
             return self.send(h, 200, {'data': [{'type': 'model', 'id': m['id'], 'display_name': m['display_name'],
                                                 'created_at': '2026-11-01T00:00:00Z'} for m in MODELS],
                                       'has_more': False, 'first_id': MODELS[0]['id'], 'last_id': MODELS[-1]['id']})
         if path not in ('/v1/messages', '/v1/messages/count_tokens') or h.command != 'POST':
-            entry['status'] = 404
+            entry.update(status=404, duration_ms=ms())
             self.log(user, entry)
             return self.send(h, 404, {'type': 'error', 'error': {'type': 'not_found_error',
                                                                  'message': 'Not offered by IO'}})
@@ -440,6 +450,13 @@ class Gateway:
             obj = json.loads(body or b'{}')
         except ValueError:
             return self.send(h, 400, {'type': 'error', 'error': {'type': 'invalid_request_error', 'message': 'Bad JSON'}})
+        # Handle count_tokens locally: idli-remote returns 404 on count_tokens, and forwarding a giant tool-result
+        # count_tokens request through ccproxy used to burn 40+ seconds and run NER over JSON schemas (2026-12-02).
+        if path == '/v1/messages/count_tokens':
+            est = max(1, len(body) // 4)
+            entry.update(status='local', input_tokens=est, duration_ms=ms())
+            self.log(user, entry)
+            return self.send(h, 200, {'input_tokens': est})
         entry['model_asked'] = obj.get('model')
         if obj.get('model') not in ALLOWED_MODELS:
             obj['model'] = MODELS[0]['id']
@@ -486,7 +503,7 @@ class Gateway:
         usage = tap.harvest()
         if usage and path == '/v1/messages':
             self.usage.add(user, obj['model'], usage)
-        entry.update(status='done', usage=usage)
+        entry.update(status='done', usage=usage, duration_ms=ms())
         self.log(user, entry)
 
     def handler(self):

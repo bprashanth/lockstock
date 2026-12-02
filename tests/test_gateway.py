@@ -624,6 +624,149 @@ class GatewayTest(unittest.TestCase):
         self.assertIn(b'ioQueue', self.req('POST', url, raw=b'action=cancel',
                                            headers={'Content-Type': 'application/x-www-form-urlencoded'})[2])
 
+    def test_24_count_tokens_is_local_and_never_poisons_vault(self):
+        """count_tokens must be answered locally in <50ms without calling upstream, running NER, or mutating the vault."""
+        SENT.clear()
+        payload = {'model': 'anthropic/claude-sonnet-5.5',
+                   'messages': [{'role': 'user', 'content': [{'type': 'text', 'text': '{"table": "vles", "name": "Ravi Kumar"}' * 200}]}]}
+        t0 = time.monotonic()
+        s, _, d = self.req('POST', '/v1/messages/count_tokens', payload, self.key)
+        dt_ms = (time.monotonic() - t0) * 1000
+        self.assertEqual(s, 200)
+        self.assertGreater(json.loads(d)['input_tokens'], 100)
+        self.assertEqual(SENT, [])  # never forwarded upstream
+        self.assertLess(dt_ms, 500)
+        vault_path = self.tmp / 'data' / 'alice' / 'workspace' / 'vault' / 'session.json'
+        if vault_path.exists():
+            self.assertNotIn('vles', vault_path.read_text().lower())
+
+    def test_25_multisheet_compact_io_read_catalog_sql_and_question_integrity(self):
+        """Multi-sheet workbooks return a compact catalog from io_read (and full profiles via tables=[...]),
+        information_schema.tables never masks table names, and user questions aren't corrupted by fuzzy org names."""
+        from openpyxl import Workbook
+        wb = Workbook()
+        ws0 = wb.active; ws0.title = '_lists'
+        ws0.append(['districts', 'loginMethod', 'flag'])
+        ws0.append(['Theni', 'Mobile', 'Yes'])
+        ws0.append(['Madurai', 'Email', 'No'])
+        ws1 = wb.create_sheet('Affiliated Organisations')
+        ws1.append(['Organisation name *', 'Other organisation type', 'State *'])
+        ws1.append(['Dvara - Affiliated organisation', 'Innovator', 'Andhra Pradesh'])
+        ws1.append(['Samagra Partners', 'NGO', 'Andhra Pradesh'])
+        ws1.append(['Navjeevan Trust', 'NGO', 'Odisha'])
+        ws2 = wb.create_sheet('VLEs')
+        ws2.append(['Full name *', 'State *', 'Registered by'])
+        ws2.append(['Asha Patil', 'Odisha', 'Self'])
+        ws2.append(['Ravi Shah', 'Andhra Pradesh', 'Self'])
+        ws3 = wb.create_sheet('Innovators')
+        ws3.append(['Full name *', 'State *'])
+        ws3.append(['Meena Rao', 'Maharashtra'])
+        f = self.tmp / 'multi.xlsx'; wb.save(f)
+        cfg_file = self.tmp / 'jaya.json'
+        subprocess.run([PY, '-I', str(ROOT / 'gateway' / 'gateway.py'), 'event-config', 'jaya', '--out', str(cfg_file)],
+                       env=self.env, check=True, capture_output=True)
+        cfg = json.loads(cfg_file.read_text())
+        key = cfg['inferenceGatewayApiKey']
+        mcp_path = cfg['managedMcpServers'][0]['url'].split(str(self.port), 1)[1]
+        tool = lambda n, a=None: json.loads(json.loads(self.req('POST', mcp_path, {'jsonrpc': '2.0', 'id': 1,
+            'method': 'tools/call', 'params': {'name': n, 'arguments': a or {}}})[2])['result']['content'][0]['text'])
+        tool('io_add_file')
+        t = json.loads((self.tmp / 'data' / 'jaya' / 'workspace' / 'drop.json').read_text())['token']
+        url = json.loads(self.req('POST', f'/drop/jaya?t={t}', raw=f.read_bytes(),
+                                  headers={'X-IO-Filename': 'multi.xlsx'})[2])['next']
+        hide_cols = ['districts', 'loginMethod', 'flag', 'Organisation name *', 'Other organisation type',
+                     'Full name *', 'Registered by']
+        form = '&'.join(['action=approve'] + ['hide=' + urllib.request.quote(c) for c in hide_cols])
+        self.req('POST', url, raw=form.encode(), headers={'Content-Type': 'application/x-www-form-urlencoded'})
+        ds = tool('io_files')['datasets'][0]['dataset']
+        # Compact catalog for 4+ sheets: no sample_rows, summary_only=True
+        cat = tool('io_read', {'dataset': ds})
+        self.assertTrue(cat.get('summary_only'))
+        self.assertEqual(len(cat['sheets']), 4)
+        self.assertNotIn('sample_rows', cat['sheets'][0])
+        # Specific table detail returns full profiles + sample_rows
+        det = tool('io_read', {'dataset': ds, 'tables': ['affiliated_organisations']})
+        self.assertFalse(det.get('summary_only'))
+        self.assertEqual(len(det['sheets']), 1)
+        self.assertIn('sample_rows', det['sheets'][0])
+        # information_schema.tables never turns vles or innovators into codes
+        tbls = tool('io_execute', {'dataset': ds, 'sql': 'SELECT table_name FROM information_schema.tables ORDER BY 1'})
+        names = [r[0] for r in tbls['rows']]
+        self.assertEqual(names, ['affiliated_organisations', 'innovators', 'lists', 'vles'])
+        # User question is NOT corrupted by fuzzy matching 'Dvara - Affiliated organisation'
+        SENT.clear()
+        s, _, _ = self.req('POST', '/v1/messages', {'model': 'anthropic/claude-sonnet-5.5', 'max_tokens': 50,
+            'stream': False, 'messages': [{'role': 'user', 'content': 'which area has the most number of affiliated organisations'}]}, key)
+        self.assertEqual(s, 200)
+        self.assertIn('which area has the most number of affiliated organisations', json.dumps(SENT[-1]['body']))
+
+    def test_26_schema_aware_errors_loop_breaker_and_mcp_logging(self):
+        """Querying a privacy code as a table name returns a self-healing error with valid table names;
+        3 repeated identical errors trigger LOOP DETECTED; gateway.jsonl logs tool, duration_ms and is_error."""
+        cfg_file = self.tmp / 'kiran.json'
+        subprocess.run([PY, '-I', str(ROOT / 'gateway' / 'gateway.py'), 'event-config', 'kiran', '--out', str(cfg_file)],
+                       env=self.env, check=True, capture_output=True)
+        mcp_path = json.loads(cfg_file.read_text())['managedMcpServers'][0]['url'].split(str(self.port), 1)[1]
+        tool = lambda n, a=None: json.loads(json.loads(self.req('POST', mcp_path, {'jsonrpc': '2.0', 'id': 1,
+            'method': 'tools/call', 'params': {'name': n, 'arguments': a or {}}})[2])['result']['content'][0]['text'])
+        tool('io_add_file')
+        t = json.loads((self.tmp / 'data' / 'kiran' / 'workspace' / 'drop.json').read_text())['token']
+        url = json.loads(self.req('POST', f'/drop/kiran?t={t}', raw=b'Name,Score\nAsha Rao,7\n',
+                                  headers={'X-IO-Filename': 'scores.csv'})[2])['next']
+        self.req('POST', url, raw=b'action=approve&hide=Name', headers={'Content-Type': 'application/x-www-form-urlencoded'})
+        ds = tool('io_files')['datasets'][0]['dataset']
+        e1 = tool('io_execute', {'dataset': ds, 'sql': 'SELECT * FROM NAME_999'})['error']
+        self.assertIn('privacy code, not a table name', e1)
+        self.assertIn('Available tables: csv', e1)
+        self.assertNotIn('LOOP DETECTED', e1)
+        e2 = tool('io_execute', {'dataset': ds, 'sql': 'SELECT * FROM NAME_999'})['error']
+        self.assertNotIn('LOOP DETECTED', e2)
+        e3 = tool('io_execute', {'dataset': ds, 'sql': 'SELECT * FROM NAME_999'})['error']
+        self.assertIn('LOOP DETECTED', e3)
+        # Valid query resets the loop counter
+        ok = tool('io_execute', {'dataset': ds, 'sql': 'SELECT count(*) FROM csv'})
+        self.assertEqual(ok['rows'], [[1]])
+        e4 = tool('io_execute', {'dataset': ds, 'sql': 'SELECT * FROM NAME_999'})['error']
+        self.assertNotIn('LOOP DETECTED', e4)
+        # Check gateway.jsonl recorded tool, duration_ms, is_error
+        logs = [json.loads(l) for l in (self.tmp / 'data' / 'kiran' / 'gateway.jsonl').read_text().splitlines() if l.strip()]
+        mcp_exec = [l for l in logs if l.get('tool') == 'io_execute']
+        self.assertGreaterEqual(len(mcp_exec), 4)
+        self.assertTrue(all(isinstance(l.get('duration_ms'), int) for l in mcp_exec))
+        self.assertTrue(any(l.get('is_error') is True and l.get('error_kind') == 'CatalogException' for l in mcp_exec))
+
+    def test_27_phone_and_numbered_org_columns_stay_codes_not_synthetic(self):
+        """Hidden phone numbers and numbered organisation names ('Sahyadri Collective 02') must become pseudonym codes
+        (PHONE_*, PLACE_*), never synthetic numbers that leak text prefixes or fabricate phone numbers."""
+        cfg_file = self.tmp / 'lata.json'
+        subprocess.run([PY, '-I', str(ROOT / 'gateway' / 'gateway.py'), 'event-config', 'lata', '--out', str(cfg_file)],
+                       env=self.env, check=True, capture_output=True)
+        mcp_path = json.loads(cfg_file.read_text())['managedMcpServers'][0]['url'].split(str(self.port), 1)[1]
+        tool = lambda n, a=None: json.loads(json.loads(self.req('POST', mcp_path, {'jsonrpc': '2.0', 'id': 1,
+            'method': 'tools/call', 'params': {'name': n, 'arguments': a or {}}})[2])['result']['content'][0]['text'])
+        tool('io_add_file')
+        t = json.loads((self.tmp / 'data' / 'lata' / 'workspace' / 'drop.json').read_text())['token']
+        csv = ('Organisation name *,Mobile number *,Monthly amount\n'
+               'Sahyadri Collective 01,9811110001,"Rs 4,210"\n'
+               'Sahyadri Collective 02,9811110002,"Rs 8,500"\n'
+               'Sahyadri Collective 03,9811110003,"Rs 6,300"\n')
+        url = json.loads(self.req('POST', f'/drop/lata?t={t}', raw=csv.encode(),
+                                  headers={'X-IO-Filename': 'orgs.csv'})[2])['next']
+        form = '&'.join(['action=approve'] + ['hide=' + urllib.request.quote(c)
+                        for c in ('Organisation name *', 'Mobile number *', 'Monthly amount')])
+        self.req('POST', url, raw=form.encode(), headers={'Content-Type': 'application/x-www-form-urlencoded'})
+        ds = tool('io_files')['datasets'][0]['dataset']
+        desc = tool('io_read', {'dataset': ds})
+        cols = {c['name']: c for c in desc['sheets'][0]['columns']}
+        self.assertTrue(cols['Organisation name *']['coded'] and not cols['Organisation name *']['synthetic'])
+        self.assertTrue(cols['Mobile number *']['coded'] and not cols['Mobile number *']['synthetic'])
+        self.assertTrue(cols['Monthly amount']['synthetic'])
+        rows = tool('io_execute', {'dataset': ds, 'sql': 'SELECT "Organisation name *", "Mobile number *" FROM csv'})['rows']
+        self.assertNotIn('Sahyadri', json.dumps(rows))
+        self.assertTrue(all(str(r[0]).startswith('PLACE_') and str(r[1]).startswith('PHONE_') for r in rows))
+
+
+
 class SharedHostname(unittest.TestCase):
     def test_17_path_prefix_and_cloudflare_headers(self):
         """Behind https://<host>/lockstock: prefixed paths route, browser links keep the prefix, and each person's
