@@ -8,9 +8,9 @@ Every recent incident has followed the same pattern: a real data value (`"a"`, `
 
 The underlying flaw is **collapsing three distinct planes into one flat text stream**:
 
-1. **Catalog / Schema plane** — table names, column names, `information_schema`, JSON protocol keys, SQL error messages.
-2. **Code / History plane** — the model's own past replies, `tool_use` SQL statements, and IO-generated `tool_result` payloads.
-3. **Data / Tuple plane** — private cell values inside hidden columns and newly typed user free text.
+1. **Catalog / Schema plane** - table names, column names, `information_schema`, JSON protocol keys, SQL error messages.
+2. **Code / History plane** - the model's own past replies, `tool_use` SQL statements, and IO-generated `tool_result` payloads.
+3. **Data / Tuple plane** - private cell values inside hidden columns and newly typed user free text.
 
 Running stateful, lossy, fuzzy string substitution over all three planes on every turn causes **redaction injection**, breaks prompt caching, burns minutes of CPU recompiling matchers per cell, and gaslights the model by rewriting its own past working SQL into broken SQL.
 
@@ -27,14 +27,14 @@ Running stateful, lossy, fuzzy string substitution over all three planes on ever
 
 | Phase | Wall Time | Root Cause | Fixed By |
 |---|---:|---|---|
-| Initial turn + drop link | ~31 s | Title gen + `io_files` + `io_add_file` | — |
-| Human upload & column review | 331 s | Person reviewing 18 sheets (normal human time) | — |
+| Initial turn + drop link | ~31 s | Title gen + `io_files` + `io_add_file` | - |
+| Human upload & column review | 331 s | Person reviewing 18 sheets (normal human time) | - |
 | Cold mask #1 after vault seeded | ~33 s | Proxy masking chat against 5,675-value vault with per-call regex/fuzzy rebuild | P02, P03 |
 | `io_files` running `describe()` and throwing it away | **89 s** | `GET /datasets` calls `status()` → `ws.describe(ds)` then strips all schema keys | P04 |
 | `io_read` running `describe()` a second time | **86 s** | `describe()` uncached; `_known` + `_fuzzy_candidates` rebuilt per cell (~128 ms/cell) | P02, P04 |
 | `count_tokens` (404) + cache-bust cold mask #2 | **76 s** | 42.5 s running NER over 120 KB `io_read` JSON (minting `NAME_1237 = "vles"`!) + 33 s re-masking chat | P01, P02 |
 | Useful exploration (`Read` chunks + first ~12 SQLs) | ~120 s | Spilled 120 KB `io_read` forced 5 `Read` + 2 `Glob` turns; actual answer found at `msg[45]` | P04 |
 | Failed-query gaslighting loop | **~430 s** | Corrupted question (`PLACE_850`) + `NAME_1237` history rewrite → 56 identical `Table does not exist` failures | P01, P02, P03, P04 |
-| Client-side gap (`05:56:17` → `06:19:07`) | 1,370 s | Zero gateway requests; exact 109-message retry at `06:19:07` (laptop sleep / dropped stream / Retry) | — |
+| Client-side gap (`05:56:17` → `06:19:07`) | 1,370 s | Zero gateway requests; exact 109-message retry at `06:19:07` (laptop sleep / dropped stream / Retry) | - |
 
-With Proposals 01–04 in place, tester's post-review turnaround drops from **~14 minutes of active machine/model spinning (excluding human review and the client sleep gap)** to **~15–25 seconds** (2–4 model calls, <1 s total IO time, zero failed queries).
+With Proposals 01-04 in place, the tester's post-review turnaround drops from **~14 minutes of active machine/model spinning (excluding human review and the client sleep gap)** to **~15-25 seconds** (2-4 model calls, <1 s total IO time, zero failed queries).

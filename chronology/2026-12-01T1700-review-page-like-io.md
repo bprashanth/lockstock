@@ -31,7 +31,7 @@ Follows [2026-12-01T1230](2026-12-01T1230-public-address-behind-cloudflare.md). 
 - **The drop and done pages** use the same dark style.
 - **Checked in a browser:** a second gateway on port 8872 with its own data folder in the scratchpad, driven by
   Playwright with `household_survey.xlsx` and `students_2025_26.xlsx`. Clicking hid Gender and showed Village, and
-  the saved choice matched. Shots 106–112; 110 was taken before the row-number fix in 111.
+  the saved choice matched. Shots 106-112; 110 was taken before the row-number fix in 111.
 - The live gateway was restarted with the new page. All 20 gateway tests pass.
 
 ## Found

@@ -12,5 +12,5 @@ The proxy only learns which kind it is from the signature, at the end of the blo
 the gateway routes the request to a model that doesn't sign thinking (it knows from `LOCKSTOCK_ROUTES`).
 
 Same family: Desktop's line for an IO tool call shows its input as sent, so a dashboard title reads "Nutrition
-Screening Coverage 2023 — PLACE_001 vs PLACE_002". io's proxy leaves IO tool inputs coded on purpose, because IO
+Screening Coverage 2023 - PLACE_001 vs PLACE_002". io's proxy leaves IO tool inputs coded on purpose, because IO
 expects codes. Only the label is affected; the page itself shows real names.

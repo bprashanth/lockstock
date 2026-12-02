@@ -318,11 +318,11 @@ exactly as the model would get them: the same code path as the real thing (codes
 number columns, the text check on the other columns), on a scratch copy of the vault that is never saved (test 19).
 A sheet laid out like one the person already reviewed (the same column names, io's `header_key`) starts with their
 earlier choices instead of our suggestions (test 20). The same file again was already the same dataset: its id is a
-hash of its bytes, so it keeps its approval and its codes. Shots 106–112.
+hash of its bytes, so it keeps its approval and its codes. Shots 106-112.
 
 ## The owner's laptop run (12-01 evening)
 
-A dashboard request on a 5,000-row camera-trap file took 6–8 minutes, and the result was confusing. The causes:
+A dashboard request on a 5,000-row camera-trap file took 6-8 minutes, and the result was confusing. The causes:
 - each query re-coded the whole workbook (3 s each, 34 of them); it's now kept, at 0.12 s;
 - a hidden one-letter value ("a") coded every "a" in Claude's own code, so its edits failed; fixed in io;
 - DeepSeek wrote the page three times;
@@ -337,7 +337,7 @@ Three io benchmark cases (four turns each), the students file and the owner's ca
 through the public address. Every answer matched the benchmark's answers or the file, and no private value
 reached the model. Four gateway slowdowns were found and fixed: an unchanged vault rewritten on every request,
 the leak check recompiling patterns, repeated fuzzy-matching work, and a query per column. A 555 s turn is now
-normal again, and the camera-trap dashboard went from 6–8 minutes to under 3. Cells are cited by their real Excel
+normal again, and the camera-trap dashboard went from 6-8 minutes to under 3. Cells are cited by their real Excel
 address. Details: chronology 2026-12-01T1900; open questions in `todos/`.
 
 ## Not verified (needs a person or another machine)

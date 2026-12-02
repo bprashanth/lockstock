@@ -37,12 +37,12 @@ the error; no cell values.
   io benchmark files `anc4_coverage.csv`, `maternal_health.xlsx`, `school_attendance_nested.xlsx`,
   `nutrition_review_side_by_side.xlsx`, a broken `.xlsx`, an old `.xls`, a PDF and a text file in a subfolder).
   A fresh person: the confirmation came up for 7, all checked in 6 s, six reviews in a row. The same folder again
-  for the `e2e` person: every file "already shared". Shots 129–132.
+  for the `e2e` person: every file "already shared". Shots 129-132.
 - Desktop (`e2e`, DeepSeek under the Sonnet name): "Joining regen_data and Resto_site_info on Site, total Count
   per site Type? In Restored sites, which species has the highest total?" Right in 66 s (8 model calls): Restored
   1,282, Benchmark 903, Naturally regenerating 380; Cullenia exarillata and Syzygium cumini tied at 191, both named.
   Species, forest and surveyor names were hidden: none of them is in what was sent to the model, while visible
-  values are. Shots 133–134.
+  values are. Shots 133-134.
 
 ## Answered, not changed
 - **Which files are coded:** only Excel and CSV files added through IO are reviewed and coded. Lockstock doesn't

@@ -299,7 +299,7 @@ def screen_doubtful_pii(messages, proxy, state_file, may_warn=True):
             bullets.append(f"- **`{h['text']}`** looks like a spelling of a hidden value (`{h['match']}`)")
         elif h['kind'] == 'partial':
             if h.get('count', 1) > 1:
-                bullets.append(f"- **`{h['text']}`** matches {h['count']} hidden names (`{h['match']}`) — type a full name to look up one specific person")
+                bullets.append(f"- **`{h['text']}`** matches {h['count']} hidden names (`{h['match']}`) - type a full name to look up one specific person")
             else:
                 bullets.append(f"- **`{h['text']}`** matches part of a hidden name (`{h['match']}`)")
         else:

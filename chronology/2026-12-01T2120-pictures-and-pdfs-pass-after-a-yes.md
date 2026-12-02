@@ -27,7 +27,7 @@ Until now the gateway withheld every picture and PDF block, and every direct rea
 ## Checked in Desktop (`e2e`, through `silo.idli.cc`)
 - io benchmark `facility_delivery_report.pdf` attached, "What is the main finding?": the model asked to read it,
   IO answered with the warning (shot 135). "yes, I'm fine with this": answered in 16 s, Nalanda 70→79% and
-  Kishanganj 50→60% as in the benchmark answer, but "9–10 points each" is wrong for Purnia (+11): a model slip
+  Kishanganj 50→60% as in the benchmark answer, but "9-10 points each" is wrong for Purnia (+11): a model slip
   (shot 136).
 - A screenshot attached: the warning before any model call (137). "no, keep it out": no picture sent, the model
   carried on without it (138). Same picture in a new chat: asked again; "yes": sent (1 image block) and described
@@ -46,7 +46,7 @@ after attaching a screenshot on their laptop, the thinking showed its path: "doe
   while a picture's yes carried over. Now a yes holds for the same file in any chat; a no is never kept. Other
   attached files read as text are known by a hash of the text. Test 06: a PDF yes in one chat holds in another.
 - Desktop: the PDF in a new chat was asked about once (new key), yes gave Kishanganj 60% (right); the same PDF
-  in another new chat went through without asking, Nalanda 79% (right). Shots 140–142.
+  in another new chat went through without asking, Nalanda 79% (right). Shots 140-142.
 - **"Did it read it?"** On the owner's run the gateway log shows one model call, then IO's warning 7 s later; no
   request carrying the picture was forwarded. Shot 140 shows the same thing here: Desktop tells the model a file
   was attached, the model's thinking says it will read it, Desktop reads it on the laptop, and the result is what

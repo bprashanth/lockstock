@@ -2,7 +2,7 @@
 
 ## Problem
 
-In tester's session, three separate failures stemmed from treating schema metadata and protocol payloads as untrusted user prose:
+In the tester's session, three separate failures stemmed from treating schema metadata and protocol payloads as untrusted user prose:
 
 1. **`count_tokens` poisoned the vault with a table name (`NAME_1237 = "vles"`).**
    - Claude Desktop sent `POST /v1/messages/count_tokens` containing the 120 KB `io_read` JSON inside a single `role: user` text message.
@@ -25,16 +25,16 @@ In tester's session, three separate failures stemmed from treating schema metada
 ### 2. Workspace Schema Allowlist (Catalog Identifiers Are Not Private Data)
 - Every approved workbook's **sheet names, DuckDB `table_name(sheet)` identifiers, and column names** are explicitly shown to the model by design (stated on the consent review page).
 - Add `privacy.schema_terms(data_dir)` returning the normalised set of all table names (`table_name(sheet)` / slugified sheet names) and column names across mask-mode files.
-- In `privacy.proxy_vault` and `privacy.active_vault`: exclude any vault entry whose normalised value is in `schema_terms` (unless it is a hard checksummed/structured personal identifier like phone, email, Aadhaar, PAN, etc. — columns are never named after an Aadhaar number, and checking `not regex_engine(v)` guarantees zero risk).
+- In `privacy.proxy_vault` and `privacy.active_vault`: exclude any vault entry whose normalised value is in `schema_terms` (unless it is a hard checksummed/structured personal identifier like phone, email, Aadhaar, PAN, etc. - columns are never named after an Aadhaar number, and checking `not regex_engine(v)` guarantees zero risk).
 - In `privacy._code_frame` / `ccproxy`: never let the NER scanner mint a code for a known schema identifier.
 
 ### 3. Structured, Exact-Only `Workspace.mask_value` & Catalog-Aware `Workspace.query`
 - Queries with `mask=True` already execute on **pre-coded frames**, where every hidden cell is already replaced by its code (`NAME_001`, synthetic numbers, etc.).
 - Therefore, post-query `mask_value` is a belt-and-braces defense *only* for unmasked free-text columns that might accidentally echo a known private value.
 - Changes in `gateway/ioservice.py`:
-  - **Catalog queries (`information_schema.*`, `duckdb_tables()`, `duckdb_columns()`, `PRAGMA`/`SHOW`):** Never run `mask_value` on schema-inspection results — table and column names are catalog metadata, never row tuples.
+  - **Catalog queries (`information_schema.*`, `duckdb_tables()`, `duckdb_columns()`, `PRAGMA`/`SHOW`):** Never run `mask_value` on schema-inspection results - table and column names are catalog metadata, never row tuples.
   - **Numeric values returned by SQL (`int`, `float`):** Never run text redaction or fuzzy matching on computed numeric outputs; only mask an integer/float if its exact normalised value is a known *direct identifier* in the vault (e.g. a phone number or 8+ digit ID), never an arbitrary 4-decimal float computed by `AVG()`.
-  - **String values in `mask_value`:** Run **exact known-value matching + hard regex validators only — NEVER fuzzy matching (`difflib`)**. Fuzzy matching a structured database cell (`"innovators"` → `PLACE_869`, `"West Bengal"` → `"West VALUE_1113"`) has zero privacy benefit and massive corruption cost.
+  - **String values in `mask_value`:** Run **exact known-value matching + hard regex validators only - NEVER fuzzy matching (`difflib`)**. Fuzzy matching a structured database cell (`"innovators"` → `PLACE_869`, `"West Bengal"` → `"West VALUE_1113"`) has zero privacy benefit and massive corruption cost.
 
 ## Privacy Analysis
 - **Leak risk:** None for real private values. Hidden columns are already coded before DuckDB ever sees them. Visible free-text columns still get exact known-value + regex-validator masking. Hard identifiers (phone, email, Aadhaar, PAN, etc.) cannot be exempted by the schema allowlist.

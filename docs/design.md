@@ -48,9 +48,9 @@ numbers and Excel exports with real values also depend on IO holding the data an
 Rules of thumb:
 - **Do you know the steps before you start?** Then one query or a script. If the next step depends on what the last
   one found, you need the agent.
-- **Clean data, known question shape?** The simple chatbot is faster and cheaper: each extra model call costs 10–20 s
+- **Clean data, known question shape?** The simple chatbot is faster and cheaper: each extra model call costs 10-20 s
   with DeepSeek, and every call re-sends the whole chat.
-- **Measured here:** simple questions took 1–3 model calls; a question across two files 8 (66 s); a dashboard 20+
+- **Measured here:** simple questions took 1-3 model calls; a question across two files 8 (66 s); a dashboard 20+
   queries. The 2026-12-02 tester chat took 85 queries for one question; see
   [handoff/2026-12-02-tester-slow-chat.md](../handoff/2026-12-02-tester-slow-chat.md).
 - **Failure modes.** The agent can wander (46 exploratory queries once; 63 failing ones in the tester chat). The

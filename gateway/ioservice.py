@@ -743,8 +743,8 @@ function showGeoMenu(col, anchor){
   const mode = geoModes[col] || 'donut';
   const cur = !isHid ? 'show' : mode;
   pop.innerHTML = `<div class=pop-head><span>Location: <b>${esc(col)}</b></span><span>choose mode</span></div>`
-    + `<button type=button class="opt ${cur === 'donut' ? 'on' : ''}" data-m="donut"><span class=opt-t>Hide · Donut mask (0.5–2 km) — default</span><span class=opt-d>Shifts each point 0.5–2 km away. Hides exact addresses while keeping regional patterns usable.</span></button>`
-    + `<button type=button class="opt ${cur === 'synthetic' ? 'on' : ''}" data-m="synthetic"><span class=opt-t>Hide · Synthetic numbers</span><span class=opt-d>Made-up coordinates of the same shape. Strongest privacy for chat; real points still appear in dashboards and exports.</span></button>`
+    + `<button type=button class="opt ${cur === 'donut' ? 'on' : ''}" data-m="donut"><span class=opt-t>Hide: Donut mask (0.5-2 km) - default</span><span class=opt-d>Shifts each point 0.5-2 km away. Hides exact addresses while keeping regional patterns usable.</span></button>`
+    + `<button type=button class="opt ${cur === 'synthetic' ? 'on' : ''}" data-m="synthetic"><span class=opt-t>Hide: Synthetic numbers</span><span class=opt-d>Made-up coordinates of the same shape. Strongest privacy for chat; real points still appear in dashboards and exports.</span></button>`
     + `<button type=button class="opt ${cur === 'show' ? 'on' : ''}" data-m="show"><span class=opt-t>Show real coordinates</span><span class=opt-d>Sends exact lat/long to the AI model as-is.</span></button>`;
   const r = anchor.getBoundingClientRect();
   pop.style.display = 'block';
@@ -776,10 +776,10 @@ function render(){
     const gmode = geoModes[c] || 'donut';
     let why = '';
     if (hidden.has(c)) {
-      why = isGeo ? (gmode === 'donut' ? 'hidden · donut (0.5–2 km) ▾' : 'hidden · synthetic ▾')
+      why = isGeo ? (gmode === 'donut' ? 'hidden: donut (0.5-2 km) ▾' : 'hidden: synthetic ▾')
                   : (s.why[c] ? 'hidden: ' + s.why[c] : 'hidden: you chose this');
     } else if (isGeo) {
-      why = 'location · click for options ▾';
+      why = 'location: click for options ▾';
     }
     return `<th class="${cls(c)}" data-c="${i}" title="${esc((why ? why + '. ' : '') + (isGeo ? 'Click to choose Donut mask, Synthetic numbers, or Show real coordinates' : (hidden.has(c) ? 'Click to show this column to the AI model' : 'Click to hide this column from the AI model')))}">${esc(c)}${why && !p ? `<span class=why>${esc(why)}</span>` : ''}</th>`;
   }).join('') + '</tr></thead><tbody>';
@@ -806,7 +806,7 @@ function render(){
   });
   const here = s.columns.filter(c => hidden.has(c)).length;
   const shown = rows.length < s.total ? `Showing the first ${rows.length} of ${s.total} rows. ` : `${s.total} rows. `;
-  const don = p && p.donut && p.donut.length ? ` Location columns (${p.donut.map(esc).join(', ')}) are donut-shifted 0.5–2 km so exact addresses stay private while regional patterns remain usable.` : '';
+  const don = p && p.donut && p.donut.length ? ` Location columns (${p.donut.map(esc).join(', ')}) are donut-shifted 0.5-2 km so exact addresses stay private while regional patterns remain usable.` : '';
   const syn = p && p.synthetic.length ? ` Hidden number columns (${p.synthetic.map(esc).join(', ')}) get made-up numbers of the same shape, so the model can write code but not learn them.` : '';
   $('#note').innerHTML = esc(shown) + (p
     ? 'Orange cells are codes/masked values the AI model gets instead of your values; you\'ll see your real values in Claude\'s answers.' + don + syn
@@ -864,7 +864,7 @@ def consent_page(ws, ds, token, sugg, n=PREVIEW_ROWS):
 <button type=button id=preview>Preview</button><button type=button id=back style="display:none">Back</button>
 <button name=action value=cancel>Cancel</button><button class=go name=action value=approve>Share with codes</button></div></form>
 <script id=data type="application/json">{data}</script><script>{REVIEW_JS}</script>
-<script>const pos=sessionStorage.getItem('ioPos'); if(pos) document.querySelector('.file').textContent+=' · file '+pos;</script>"""
+<script>const pos=sessionStorage.getItem('ioPos'); if(pos) document.querySelector('.file').textContent+=' - file '+pos;</script>"""
     return PAGE.format(title='Review ' + html.escape(meta['file']), body=body)
 
 

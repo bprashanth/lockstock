@@ -51,7 +51,7 @@ Their screenshot and file paths were on the laptop, not here.
   - a warning on leaving mid-way;
   - the review page is fetched in the background, so it opens at once.
 
-  Shots 113–114 (upload slowed to 120 KB/s). "Share with codes" now disables the buttons and says it's working.
+  Shots 113-114 (upload slowed to 120 KB/s). "Share with codes" now disables the buttons and says it's working.
 - **No local files:** in protected mode the gateway no longer offers the model `Write`, `Edit`, `NotebookEdit`,
   `present_files` or Desktop artifacts. Whatever they make holds codes, not real values, and Desktop shows it as
   the result. The model is told results go out as an answer, an `io_publish` link or an `io_export` link. Test 05

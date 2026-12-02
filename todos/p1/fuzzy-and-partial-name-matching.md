@@ -10,7 +10,7 @@ Opened 2026-12-02 after the tester incident and redesign review.
 
 ## Open work for P1
 1. **Whole-word partial name matching (safe, no substring traps):**
-   - If `"Meera Deshmukh"` is in the vault, matching whole-word `"Meera"` or `"Deshmukh"` (using strict word boundaries `\b...\b`, never substring matching like `"ill"` inside `"dill"`) is useful — currently handled via human-in-the-loop confirmation when a single word unambiguously matches a part of a hidden `NAME_`.
+   - If `"Meera Deshmukh"` is in the vault, matching whole-word `"Meera"` or `"Deshmukh"` (using strict word boundaries `\b...\b`, never substring matching like `"ill"` inside `"dill"`) is useful - currently handled via human-in-the-loop confirmation when a single word unambiguously matches a part of a hidden `NAME_`.
    - Need a corpus test measuring precision vs. false positives on common surnames/first names (e.g., `"Devi"`, `"Kumar"`, `"Ram"`, `"Rao"` or short words) before ever promoting partial matches to automatic silent redaction.
 2. **Word-for-word typo tolerance (if ever re-enabled automatically):**
    - Rule if revisited: *"a phrase matches only if it has the same number of words, and each word is a small typo of the corresponding word (not a different word)"* (`NAME_`/`PLACE_`/`ADDRESS_` only). Currently used only to *surface* suggestions in the human-in-the-loop prompt, never to silently redact chat.

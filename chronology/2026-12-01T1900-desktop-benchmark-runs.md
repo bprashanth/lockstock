@@ -22,16 +22,16 @@ Follows [2026-12-01T1800](2026-12-01T1800-owner-laptop-run-slow-and-confusing.md
 |---|---|---|---|
 | 1 | `dev-xlsx-health-001` (2 sheets) | 4 + done | All correct: coverage 68/72/75, 75/78/80, 60/63/66; postnatal +5.0 / +3.0 pp; export right and downloadable. Turns 14, 45, 41, 41, 9 s |
 | 2 | `dev-xlsx-headers-001` (merged headings, stacked tables) | 4 + done | Values right (secondary girls 2023: 73 vs 66, gap 7.0). Cited cells wrong (E8 for E15): fixed, see below. The table title in the hidden Block column showed as a fourth "block" |
-| 3 | `dev-xlsx-regions-002` (side-by-side tables) | 4 + done | Right (2023 gap 8 pp screening, 10 referrals); cells now real (C5:C7, G5:G7); export reproduces rows 4–6, columns A–G |
+| 3 | `dev-xlsx-regions-002` (side-by-side tables) | 4 + done | Right (2023 gap 8 pp screening, 10 referrals); cells now real (C5:C7, G5:G7); export reproduces rows 4-6, columns A-G |
 | 4 | `students_2025_26.xlsx` (names, phones, Aadhaar) | 2 + done | Right (7B, 106.78, 23; 4B next; school 110.92; spotted 302 distinct names in 320 rows). Wire audit: 0 of 622 private values in 76 requests. "done" took **555 s**: found and fixed below |
-| 5–7 | owner's `camera_trap_data.xlsx` | dashboard | 365 s → 378 s (after two fixes, more exploration) → **171 s** after the third. Dashboard numbers match; real event names restored |
+| 5-7 | owner's `camera_trap_data.xlsx` | dashboard | 365 s → 378 s (after two fixes, more exploration) → **171 s** after the third. Dashboard numbers match; real event names restored |
 
 ## Found and fixed
 1. **The vault was rewritten on every request, unchanged**, and each rewrite made io's proxy re-mask the whole
    conversation (21 s for 31 messages). Lockstock's new query cache and the proxy kept setting each other off.
    io `92f5a23c`: save only on change; a new `LINK_` code keeps the mask cache. Test fails without it.
 2. **The leak check recompiled every vault value's pattern for every string** (re's cache holds 512; the vault had
-   2,233): 50–110 s per request. io `b9448912`: build once per request, one combined search, per-value only on a
+   2,233): 50-110 s per request. io `b9448912`: build once per request, one combined search, per-value only on a
    hit. Identical results on 352 strings (118 planted leaks caught by both); 111 s → 1.7 s.
 3. **Fuzzy matching rebuilt difflib's analysis 896,000 times per page.** io `85b1572f`: one matcher per value.
    Identical output on 117 texts, 1.8× faster.
@@ -51,10 +51,10 @@ and without these changes). Lockstock's 22 gateway tests pass.
 - **Cloudflare injects its analytics script** into the private pages. Our page policy blocks it, but it should be
   switched off for `silo.idli.cc` (owner's Cloudflare setting).
 - The review page says a district column "identifies someone" (io's reason wording for place headings).
-- The remaining time is DeepSeek itself: 10–20 s per step, and about 100 s to write a 12,000–15,000-token page.
+- The remaining time is DeepSeek itself: 10-20 s per step, and about 100 s to write a 12,000-15,000-token page.
 
 ## Secrets in screenshots
-Shots 115–128 show the test person `e2e`'s drop and dashboard links on synthetic and test data. They were rotated
+Shots 115-128 show the test person `e2e`'s drop and dashboard links on synthetic and test data. They were rotated
 before commit; an old dashboard link returns 404.
 
 ## Left running

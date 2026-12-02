@@ -8,7 +8,7 @@ Follows [2026-12-01T0030](2026-12-01T0030-stock-desktop-poc.md). The owner asked
 
 ## Done
 - **Routing:** `LOCKSTOCK_ROUTES` maps Desktop's Claude names to any upstream model. DeepSeek V4.1 Flash, through
-  idli-remote, did file, review, query and a correct answer in Desktop (shots 62–66).
+  idli-remote, did file, review, query and a correct answer in Desktop (shots 62-66).
 - **Unsigned thinking:** DeepSeek's reasoning blocks have no signature. io's masker skips thinking blocks, and
   io's leak check refused the next turn. The gateway now drops unsigned thinking from earlier turns (test 15).
 - **Event path:**
@@ -18,7 +18,7 @@ Follows [2026-12-01T0030](2026-12-01T0030-stock-desktop-poc.md). The owner asked
     and the config accepted ("No Claude.ai account needed").
   - The hosted MCP connected and Claude gave the drop link. The file was dropped, reviewed and shared, and the
     answer was right (applicants_2025.xlsx: 8 cities × 25, all averages match).
-  - Wire audit: 0 of 600 names, phones and emails (shots 70–93; test 16).
+  - Wire audit: 0 of 600 names, phones and emails (shots 70-93; test 16).
 - **io fix** (`../io` `f5ac3d84` on `acumen_v0`, not pushed): `privacy._redact` is ~10× faster with the same
   output (41 texts compared). io's 106 privacy and proxy tests pass. Before it, one 200-row file made each
   Desktop request take minutes.
