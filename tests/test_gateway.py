@@ -765,6 +765,70 @@ class GatewayTest(unittest.TestCase):
         self.assertNotIn('Sahyadri', json.dumps(rows))
         self.assertTrue(all(str(r[0]).startswith('PLACE_') and str(r[1]).startswith('PHONE_') for r in rows))
 
+    def test_28_doubtful_pii_asks_user_before_sending_and_honors_yes_or_no(self):
+        """Non-exact / doubtful matches (typos like 'yearwada' or partial surnames like 'Deshmukh') pause and ask the
+        person yes/no rather than silently rewriting chat. 'yes' hides them with codes and answers; 'no' sends as-is."""
+        cfg_file = self.tmp / 'maya.json'
+        subprocess.run([PY, '-I', str(ROOT / 'gateway' / 'gateway.py'), 'event-config', 'maya', '--out', str(cfg_file)],
+                       env=self.env, check=True, capture_output=True)
+        cfg = json.loads(cfg_file.read_text())
+        key = cfg['inferenceGatewayApiKey']
+        mcp_path = cfg['managedMcpServers'][0]['url'].split(str(self.port), 1)[1]
+        self.req('POST', mcp_path, {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {'name': 'io_add_file', 'arguments': {}}})
+        t = json.loads((self.tmp / 'data' / 'maya' / 'workspace' / 'drop.json').read_text())['token']
+        csv = 'Name,Village,Score\nMeera Deshmukh,Yerawada,9\nJohn Ill,Aundh,5\n'
+        url = json.loads(self.req('POST', f'/drop/maya?t={t}', raw=csv.encode(), headers={'X-IO-Filename': 'p.csv'})[2])['next']
+        self.req('POST', url, raw=b'action=approve&hide=Name&hide=Village', headers={'Content-Type': 'application/x-www-form-urlencoded'})
+
+        def ask_maya(msgs):
+            SENT.clear()
+            s, _, d = self.req('POST', '/v1/messages', {'model': 'anthropic/claude-sonnet-5.5', 'max_tokens': 50,
+                                                        'stream': False, 'messages': msgs}, key)
+            txt = json.loads(d)['content'][0]['text'] if s == 200 else d.decode()
+            return s, txt, (SENT[-1]['body'] if SENT else None)
+
+        # 1. Substring trap ('dill' vs 'John Ill') must NOT trigger any warning and goes straight through
+        s, txt, sent = ask_maya([{'role': 'user', 'content': 'check dill harvest scores'}])
+        self.assertEqual(s, 200)
+        self.assertIsNotNone(sent)
+        self.assertIn('dill', json.dumps(sent))
+
+        # 2. Typo 'yearwada' + partial surname 'Deshmukh' pause for human confirmation (upstream NOT called)
+        q1 = [{'role': 'user', 'content': 'show scores for Deshmukh in yearwada'}]
+        s, warn, sent = ask_maya(q1)
+        self.assertEqual((s, sent), (200, None))
+        self.assertIn('Quick privacy check before I send this:', warn)
+        self.assertIn('Deshmukh', warn)
+        self.assertIn('yearwada', warn)
+
+        # 3. User replies 'yes': confirmation exchange is stripped, codes replace 'Deshmukh' and 'yearwada', upstream sees codes only
+        s, ans, sent = ask_maya(q1 + [{'role': 'assistant', 'content': warn}, {'role': 'user', 'content': 'yes'}])
+        self.assertEqual(s, 200)
+        self.assertIsNotNone(sent)
+        sent_str = json.dumps(sent)
+        self.assertNotIn('Deshmukh', sent_str)
+        self.assertNotIn('yearwada', sent_str)
+        self.assertNotIn('Quick privacy check', sent_str)
+        self.assertIn('NAME_', sent_str)
+        self.assertIn('PLACE_', sent_str)
+        # Real values restored on screen for the user
+        self.assertIn('Meera Deshmukh', ans)
+        self.assertIn('Yerawada', ans)
+
+        # 4. Another partial word ('Meera') where user replies 'no': sent as written and remembered
+        q2 = [{'role': 'user', 'content': 'what about Meera?'}]
+        s, warn2, sent = ask_maya(q2)
+        self.assertIsNone(sent)
+        self.assertIn('Meera', warn2)
+        s, ans2, sent = ask_maya(q2 + [{'role': 'assistant', 'content': warn2}, {'role': 'user', 'content': 'no'}])
+        self.assertEqual(s, 200)
+        self.assertIn('Meera', json.dumps(sent))
+        # Subsequent turn with 'Meera' doesn't re-prompt
+        s, ans3, sent = ask_maya([{'role': 'user', 'content': 'compare Meera again'}])
+        self.assertIsNotNone(sent)
+        self.assertIn('Meera', json.dumps(sent))
+
+
 
 
 class SharedHostname(unittest.TestCase):

@@ -97,7 +97,8 @@ def _track_loop(user, ds, obj):
     if count >= LOOP_THRESHOLD:
         return {**obj, 'error': err + (
             f' LOOP DETECTED (repeated {count} times): Stop retrying this broken query. '
-            'Use only exact table/column names from the list above, or answer the user now with the data you already have.'
+            'Use only exact table/column names from the list above, or stop now, share what you have with the user, '
+            'and tell them to report this repeated query error to the IO/model owners.'
         )}
     return obj
 

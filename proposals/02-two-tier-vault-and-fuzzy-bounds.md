@@ -2,7 +2,7 @@
 
 ## Problem
 
-1. **Flat vault conflation (`todos/P1-what-counts-as-distinctive.md`).**
+1. **Flat vault conflation (`todos/p1/what-counts-as-distinctive.md`).**
    - Every hidden cell — even `"Yes"`, `"No"`, `"Self"`, `"Mobile"`, `"Innovator"`, `"Bengali"`, `"5"`, `"10"`, `"20"`, `"Theni"` from `_lists` dropdown sheets or hidden categorical columns — enters the same global text-hunting dictionary as `"Asha Patil"` and `"9822014477"`.
    - Once in the global dictionary, those ordinary words hijack column headings (`"Mobile number"` → `"PLACE_762 number"`), user questions (`"of affiliated organisations"` → `PLACE_850`), and the model's English (`"then I'll"` → `"PLACE_689'll"`).
 2. **Unbounded multi-word `difflib` fuzzy matching.**

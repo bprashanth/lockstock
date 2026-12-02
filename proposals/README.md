@@ -1,6 +1,6 @@
 # Lockstock & IO Architecture Proposals (2026-12-02)
 
-These proposals address the root causes behind the 2026-12-02 tester incident (one spreadsheet question taking ~42.5 minutes and failing with no answer) and the broader class of recurring redaction failures documented in `todos/P1-what-counts-as-distinctive.md`.
+These proposals address the root causes behind the 2026-12-02 tester incident (one spreadsheet question taking ~42.5 minutes and failing with no answer) and the broader class of recurring redaction failures documented in `todos/p1/what-counts-as-distinctive.md`.
 
 ## Why Architecture, Not Whack-a-Mole
 

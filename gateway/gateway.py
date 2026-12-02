@@ -26,7 +26,7 @@ ROOT = Path(__file__).resolve().parent.parent
 IO_DESKTOP = Path(os.environ.get('IO_DESKTOP', ROOT.parent / 'io' / 'desktop')).resolve()
 sys.path.insert(0, str(IO_DESKTOP))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from lib import ccproxy  # noqa: E402
+from lib import ccproxy, privacy  # noqa: E402
 import ioservice  # noqa: E402
 import hosted_mcp  # noqa: E402
 
@@ -77,6 +77,7 @@ def drop_unsigned_thinking(messages):
 SHEET_FILE = re.compile(r'\.(xlsx|xlsm|xls|csv)$', re.I)
 WARN_HEAD = "IO can't redact PDFs or pictures."
 WARN_YES = "yes, I'm fine with this"
+PII_WARN_HEAD = "Quick privacy check before I send this:"
 NOT_SENT_NOTE = ('[Not sent to the AI model: IO can\'t redact this file, and the person chose not to share it as it '
                  'is. Work without it; to share it after all, they attach it again.]')
 
@@ -184,6 +185,127 @@ def screen_attachments(messages, state_file, may_warn):
         elif state.get(a['fp']) != 'allowed':
             a['replace'](NOT_SENT_NOTE)
     return None
+
+
+def _apply_aliases_to_messages(messages, aliases):
+    """Apply user-confirmed alias -> code replacements (whole-word, case-insensitive) to user text blocks."""
+    if not aliases:
+        return
+    ordered = sorted(aliases.items(), key=lambda kv: len(kv[0]), reverse=True)
+    pat = re.compile('|'.join(r'(?<!\w)' + re.escape(k) + r'(?!\w)' for k, _ in ordered), re.I)
+    lut = {k.casefold(): v for k, v in ordered}
+    sub = lambda text: pat.sub(lambda m: lut.get(m.group().casefold(), m.group()), text)
+    for m in messages:
+        if m.get('role') != 'user':
+            continue
+        c = m.get('content')
+        if isinstance(c, str):
+            m['content'] = sub(c)
+        elif isinstance(c, list):
+            for b in c:
+                if isinstance(b, dict) and b.get('type') == 'text' and isinstance(b.get('text'), str):
+                    b['text'] = sub(b['text'])
+
+
+def _strip_pii_warnings(messages):
+    """Remove completed [assistant PII_WARN_HEAD, following user yes/no reply] exchanges before calling upstream."""
+    i = 0
+    while i < len(messages):
+        if messages[i].get('role') == 'assistant' and PII_WARN_HEAD in _text_of(messages[i]):
+            if i + 1 < len(messages) and messages[i + 1].get('role') == 'user':
+                del messages[i:i + 2]
+                continue
+        i += 1
+
+
+def screen_doubtful_pii(messages, proxy, state_file, may_warn=True):
+    """Human-in-the-loop confirmation for non-exact / doubtful PII in a newly typed user message.
+    Exact vault matches, hard regex validators (phone/email/IDs), and confident multi-word names auto-mask silently.
+    Close spellings, partial name words, and uncertain/single-word NER hits pause and ask the person yes/no."""
+    try:
+        state = json.loads(state_file.read_text())
+    except (OSError, ValueError):
+        state = {}
+    aliases = dict(state.get('aliases') or {})
+    allowed = list(state.get('allowed') or [])
+    pending = list(state.get('pending') or [])
+
+    turns = [i for i, m in enumerate(messages) if m.get('role') in ('user', 'assistant')]
+    last, prev = (turns[-1] if turns else -1), (turns[-2] if len(turns) > 1 else -1)
+
+    # Handle the user's yes/no answer to our previous PII confirmation prompt.
+    if prev >= 0 and messages[last].get('role') == 'user' and messages[prev].get('role') == 'assistant' \
+            and PII_WARN_HEAD in _text_of(messages[prev]):
+        reply = _text_of(messages[last])
+        yes = bool(re.match(r'\W*(yes|y|hide|tokenize|mask|ok|sure)\b', reply, re.I))
+        if pending:
+            if yes:
+                with proxy.lock, privacy.session_lock(proxy.data_dir):
+                    full = privacy._session_map(proxy.data_dir)
+                    vault_changed = False
+                    for item in pending:
+                        frag = item.get('text', '')
+                        nf = privacy.normalise(frag)
+                        if not nf:
+                            continue
+                        if item.get('code'):
+                            aliases[nf] = item['code']
+                        else:
+                            full.token(frag, item.get('label') or 'person_name')
+                            vault_changed = True
+                    if vault_changed:
+                        privacy._save(full)
+            else:
+                for item in pending:
+                    nf = privacy.normalise(item.get('text', ''))
+                    if nf and nf not in allowed:
+                        allowed.append(nf)
+            state = {'aliases': aliases, 'allowed': allowed, 'pending': []}
+            write_private(state_file, json.dumps(state, indent=1, ensure_ascii=False))
+        _strip_pii_warnings(messages)
+        _apply_aliases_to_messages(messages, aliases)
+        return None
+
+    # Strip any earlier completed confirmation exchanges and apply confirmed aliases before inspecting the newest turn.
+    _strip_pii_warnings(messages)
+    _apply_aliases_to_messages(messages, aliases)
+
+    if not may_warn:
+        return None
+    turns = [i for i, m in enumerate(messages) if m.get('role') in ('user', 'assistant')]
+    if not turns or messages[turns[-1]].get('role') != 'user':
+        return None
+    user_text = _text_of(messages[turns[-1]])
+    if not user_text or user_text.lower() in ('done', 'yes', 'no', 'ok', 'thanks', 'thank you'):
+        return None
+    if user_text.startswith('You are coming up with a succinct title'):
+        return None
+
+    with proxy.lock, privacy.session_lock(proxy.data_dir):
+        proxy.transformer.refresh()
+        vault = proxy.transformer.vault
+        schemas = proxy.transformer.schema_terms
+    scanner = privacy.Scanner()
+    skip = set(allowed) | set(aliases.keys())
+    hits = privacy.find_doubtful_pii(user_text, vault, scanner=scanner, schema_terms=schemas, skip=skip)
+    if not hits:
+        return None
+
+    state = {'aliases': aliases, 'allowed': allowed, 'pending': hits}
+    write_private(state_file, json.dumps(state, indent=1, ensure_ascii=False))
+    bullets = []
+    for h in hits[:8]:
+        if h['kind'] == 'fuzzy':
+            bullets.append(f"- **`{h['text']}`** looks like a spelling of a hidden value (`{h['match']}`)")
+        elif h['kind'] == 'partial':
+            if h.get('count', 1) > 1:
+                bullets.append(f"- **`{h['text']}`** matches {h['count']} hidden names (`{h['match']}`) — type a full name to look up one specific person")
+            else:
+                bullets.append(f"- **`{h['text']}`** matches part of a hidden name (`{h['match']}`)")
+        else:
+            bullets.append(f"- **`{h['text']}`** might be a private {h['match'].replace('_', ' ')}")
+    return (f"**{PII_WARN_HEAD}**\n" + '\n'.join(bullets)
+            + "\n\nReply **yes** to hide them with codes before sending, or **no** to send them as written.")
 
 
 def warning_reply(h, obj, model, text):
@@ -470,9 +592,16 @@ class Gateway:
             warning = screen_attachments(obj.get('messages', []), DATA / user / 'workspace' / 'attachments.json',
                                          may_warn=path == '/v1/messages')
             if warning:
-                entry['status'] = 'attachment_warning'
+                entry.update(status='attachment_warning', duration_ms=ms())
                 self.log(user, entry)
                 return warning_reply(h, obj, entry['model_asked'] or MODELS[0]['id'], warning)
+            pii_warning = screen_doubtful_pii(obj.get('messages', []), self.proxy(user),
+                                              DATA / user / 'workspace' / 'pii_choices.json',
+                                              may_warn=path == '/v1/messages')
+            if pii_warning:
+                entry.update(status='pii_confirm', duration_ms=ms())
+                self.log(user, entry)
+                return warning_reply(h, obj, entry['model_asked'] or MODELS[0]['id'], pii_warning)
             entry['unsigned_thinking_dropped'] = drop_unsigned_thinking(obj.get('messages', []))
         if path == '/v1/messages':
             spent = self.usage.spent_usd(user)
