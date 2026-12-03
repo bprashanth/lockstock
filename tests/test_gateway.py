@@ -1024,6 +1024,58 @@ class GatewayTest(unittest.TestCase):
         out = json.loads(d)
         self.assertEqual(out['sheets']['csv']['synthetic'], ['Weight (kg)'])
 
+    def test_32_unhidden_columns_stay_verbatim_and_done_has_back_button(self):
+        """Invariant (2026-12-03): unhidden columns (Visit Date, explicitly shown GPS, weights) must never be
+        silently rewritten into DOB_001/GPS_001 by Preview or SQL, while hard credentials embedded in prose
+        are still guarded. Done screen on brand-new upload always shows a <- Back to files button."""
+        cfg_file = self.tmp / 'maya.json'
+        subprocess.run([PY, '-I', str(ROOT / 'gateway' / 'gateway.py'), 'event-config', 'maya', '--out', str(cfg_file)],
+                       env=self.env, check=True, capture_output=True)
+        mcp_path = json.loads(cfg_file.read_text())['managedMcpServers'][0]['url'].split(str(self.port), 1)[1]
+        tool = lambda n, a=None: json.loads(json.loads(self.req('POST', mcp_path, {'jsonrpc': '2.0', 'id': 1,
+            'method': 'tools/call', 'params': {'name': n, 'arguments': a or {}}})[2])['result']['content'][0]['text'])
+        tool('io_add_file')
+        t = json.loads((self.tmp / 'data' / 'maya' / 'workspace' / 'drop.json').read_text())['token']
+        csv = (
+            'Name,Visit Date,Date of Birth,GPS,Weight (kg),Remarks\n'
+            'Asha Patil,2025-07-14,1991-03-22,"18.5565, 73.8919",54.25,Routine visit\n'
+            'Ravi Shah,2025-07-15,1988-11-04,"18.5074, 73.8077",61.50,Call 9822014477 tomorrow\n'
+        ).encode()
+        nxt = json.loads(self.req('POST', f'/drop/maya?t={t}', raw=csv,
+                                  headers={'X-IO-Filename': 'visits_inv.csv'})[2])['next']
+        s, _, page = self.req('GET', nxt)
+        self.assertEqual(s, 200)
+        pdata = json.loads(re.search(r'<script id=data type="application/json">(.*?)</script>', page.decode(), re.S).group(1))
+        # Visit Date is a plain date (not hidden, not flagged as quasi/dob); Date of Birth IS flagged as quasi
+        self.assertNotIn('Visit Date', pdata['hidden'])
+        self.assertNotIn('Visit Date', pdata['quasi'])
+        self.assertIn('Date of Birth', pdata['quasi'])
+        self.assertIn('Name', pdata['hidden'])
+
+        # Preview with ONLY Name hidden: Visit Date, shown GPS, and Weight stay 100% verbatim; embedded phone caught
+        s, _, d = self.req('POST', nxt, raw=json.dumps({'action': 'preview', 'hide': ['Name']}).encode(),
+                           headers={'Content-Type': 'application/json'})
+        self.assertEqual(s, 200)
+        rows = json.loads(d)['sheets']['csv']['rows']
+        self.assertEqual(rows[0][1], '2025-07-14')         # Visit Date untouched (no DOB_001)
+        self.assertEqual(rows[0][3], '18.5565, 73.8919')   # explicitly shown GPS untouched (no GPS_001)
+        self.assertEqual(str(rows[0][4]), '54.25')
+        self.assertNotIn('9822014477', str(rows[1][5]))    # hard credential in prose still guarded!
+
+        # Approve brand-new file -> Done page MUST have <- Back to files button pointing to /drop/maya
+        s, _, done = self.req('POST', nxt, raw=b'action=approve&hide=Name',
+                              headers={'Content-Type': 'application/x-www-form-urlencoded'})
+        self.assertEqual(s, 200)
+        dh = done.decode()
+        self.assertIn('Shared with codes.', dh)
+        self.assertIn('&lt;- Back to files', dh)
+        self.assertIn(f'/drop/maya?t={t}', dh)
+
+        # SQL also returns Visit Date and shown GPS verbatim
+        ds = tool('io_files')['datasets'][0]['dataset']
+        qrows = tool('io_execute', {'dataset': ds, 'sql': 'SELECT "Visit Date", GPS FROM csv ORDER BY "Visit Date"'})['rows']
+        self.assertEqual(qrows[0], ['2025-07-14', '18.5565, 73.8919'])
+
 
 
 

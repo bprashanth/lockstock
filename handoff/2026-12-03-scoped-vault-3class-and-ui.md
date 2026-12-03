@@ -2,8 +2,8 @@
 
 **Date:** 2026-12-03 (IST)
 **Repos touched (all local commits, NOT pushed):**
-- `lockstock` (`master`, HEAD `a3e3e12` before this doc update)
-- `../io` (`acumen_v0`, HEAD `2dc0baf6`)
+- `lockstock` (`master`)
+- `../io` (`acumen_v0`)
 
 ---
 
@@ -26,9 +26,13 @@ This handoff covers the full chain of changes since the slow-chat incident, culm
     - `Workspace.describe()` and `Workspace.query(mask=True)` merge the referenced dataset's collection into `active_scope.json` (`merge=True`) if the user reaches back to an older file.
     - `Workspace._state()` tracks `active_scope.json` mtime for query/describe cache invalidation.
 
-### B. 3-Class Column Model (NIST SP 800-188 / ISO 20889)
-- **How columns are classified today (2 stages):**
-  - **Stage 1 - Is this column PII at all? (`privacy.suggest()` -> `classify_columns()`):** Uses **both** regex/validators (`regex_engine` for phone, email, Aadhaar, PAN, IFSC, UPI, GPS, DOB), heading/shape heuristics (`_class`, `ID_HEADING`, `_looks_like_names`, free-text detector), **and the local GLiNER NER model (`Scanner`)** sampled on column cells (`person_name`, `org`, `place`, etc.).
+### B. 3-Class Column Model (NIST SP 800-188 / ISO 20889) & Regex Split
+- **Root-cause regex split (`../io/desktop/lib/privacy_engine/detect.py` & `columns.py`):**
+  - Split `REGEXES` into **`HARD_REGEXES`** (format-is-identity credentials: `email`, checksummed `aadhaar`, `pan`, `ifsc`, `upi_id`, `phone`, `vehicle_number`, `voter_id`) and **`CONTEXT_REGEXES`** (`gps` pairs, `dob` date format).
+  - Unconditional `regex_engine()` / `_redact()` / `mask_value()` run **`HARD_REGEXES` only**, enforcing the invariant that unhidden columns (`Visit Date`, explicitly shown `GPS`, weights) and dates typed in chat are never silently turned into `DOB_001` or `GPS_001`.
+  - In `classify_columns()`, plain date columns (`Visit Date`, `Payment Date`) classify as `class: 'none', rule: 'date'` (fast, skips GLiNER); `dob` only fires when the column heading indicates birth (`dob`, `birth`, `born`, `janma`).
+- **How columns are classified (2 stages):**
+  - **Stage 1 - Is this column PII at all? (`privacy.suggest()` -> `classify_columns()`):** Uses **both** validators (`HARD_REGEXES` + context-aware `CONTEXT_REGEXES`), heading/shape heuristics (`_class`, `ID_HEADING`, `_looks_like_names`, free-text detector), **and the local GLiNER NER model (`Scanner`)** sampled on column cells (`person_name`, `org`, `place`, etc.).
   - **Stage 2 - Which of the 3 tiers is it? (`column_tier()` in `../io/desktop/lib/privacy.py`):** Uses **GLiNER/validator `detected_class` first** (passed from `privacy.suggest()` via `classify_columns()`), then falls back to rules + regex + cell-shape heuristics when called without a scanner result:
     1. Meta sheets (`_lists`, `_about`) -> `quasi_id`.
     2. Model/validator `detected_class`: `person_name`, `address`, `email`, `phone`, `aadhaar`, `pan`, `bank_account`, `ifsc`, `upi_id`, `ration_card`, `voter_id`, `vehicle_number`, `ssn`, `passport` -> `direct_id`; `village`, `dob`, `gps`, `caste_category`, `age`, `org`, `place` -> `quasi_id`.
@@ -52,10 +56,10 @@ This handoff covers the full chain of changes since the slow-chat incident, culm
   - Each collection displays as a `132px x 132px` rounded square card in the dark-grey/warm-orange theme:
     - **1-file collection:** single card (`CSV` / `XLSX` badge, filename, hidden column count). Clicking opens `/consent/<user>/<ds>?t=...&edit=1` directly.
     - **Multi-file collection:** stacked card showing only protruding rounded borders behind the front card (1 border peeking for 2 files, 2 borders peeking for 3+ files; `.cwrap` wrapper prevents CSS stacking-context inversion on hover). Clicking opens an inline drawer above the grid listing every file in that collection (click any file to update, or click **Review all N** to step through all files).
-- **Editing saved decisions (`/consent/<user>/<ds>?t=...&edit=1`):**
+- **Editing saved decisions (`/consent/<user>/<ds>?t=...&edit=1`) & navigation:**
   - `handle_public()` permits `GET` with `edit=1` on already-approved datasets.
-  - `consent_page(..., editing=True, drop_url=...)` pre-loads saved `hidden` columns and `geo_modes`, shows `<- Files` back link and **Update choices** button.
-  - Submitting saves updated choices, refreshes `active_scope.json` / caches, and shows `Choices updated.` with a `<- Back to files` link.
+  - `consent_page(..., editing=True, drop_url=...)` pre-loads saved `hidden` columns and `geo_modes`, shows `<- Files` back link (shown on both new and edited files) and **Update choices** button.
+  - Submitting (for both brand-new uploads and edits) shows a styled **`<- Back to files`** button (`a.btn.go`) on the done screen so users tokenizing multiple files in one session can jump straight back to `/drop/<user>?t=...`.
 
 ### D. Earlier Commits Included in This Branch
 - **Catalog / Code / Data separation + Performance (`cc95edc`, `dc3d36a4`):**
@@ -74,20 +78,22 @@ This handoff covers the full chain of changes since the slow-chat incident, culm
 ## 2. Verification Done
 
 ### Automated Tests (all green)
-- `lockstock`: `.venv/bin/python -m unittest tests/test_gateway.py` -> **31/31 passed**
+- `lockstock`: `.venv/bin/python -m unittest tests/test_gateway.py` -> **32/32 passed**
   - Including `test_29_lat_long_defaults_to_donut_and_supports_synthetic_mode`
   - Including `test_30_scoped_vault_three_class_and_drop_collections_edit`
   - Including `test_31_preview_synthetic_float_no_hang_and_model_detected_tier` (regression for 2-decimal synthetic float preview infinite loop + GLiNER-detected `direct_id` tier)
-- `../io/desktop`: `(cd ../io/desktop && .venv/bin/pytest lib/test_privacy.py lib/test_ccproxy.py tests/test_minisql.py tests/test_unmask.py -q)` -> **122/122 passed**
-  - Including `test_column_tier_three_class_model`
+  - Including `test_32_unhidden_columns_stay_verbatim_and_done_has_back_button` (invariant: unhidden `Visit Date` and shown `GPS` stay verbatim in Preview & SQL, embedded phone still guarded, brand-new Done screen has `<- Back to files` button)
+- `../io/desktop`: `(cd ../io/desktop && .venv/bin/pytest lib/test_privacy.py lib/test_ccproxy.py tests/test_minisql.py tests/test_unmask.py -q)` -> **123/123 passed**
+  - Including `test_column_tier_three_class_model` (including GLiNER `detected_class`)
   - Including `test_scoped_vault_isolates_collections_and_keeps_full_restore`
   - Including `test_scoped_vault_refresh_and_old_code_rehydrate`
+  - Including `test_context_regexes_never_override_plain_dates_or_shown_gps`
 
 ### Live Gateway + Real Browser Visual Verification (Playwright Chromium)
 - Restarted live gateway (`127.0.0.1:8871`, `/health` returns `{"ok": true}`).
 - Verified end-to-end against synthetic test account `e2e` and visually inspected every screenshot (archived outside Git):
   - `~/lockstock-data/shots/2026-12-03-scoped-vault/` (`01..05*.png`): drop page single + 2-file + 3-file stacked cards, expanded multi-file drawer with **Review all 3**, edit screen, toggle, and save flow.
-  - `~/lockstock-data/shots/2026-12-03-ui-polish/` (`01..06*.png`): simplified one-line copy across drop/review/done screens, non-geo quasi-IDs (`Village`, `District`, `Category`) visible by default with slate `quasi-id: click to hide` indicator, click-to-hide toggling, and plain ASCII `<- Files` / `<- Back to files` links.
+  - `~/lockstock-data/shots/2026-12-03-ui-polish/` (`01..07*.png`): simplified one-line copy across drop/review/done screens, non-geo quasi-IDs (`Village`, `District`, `Category`) visible by default with slate `quasi-id: click to hide` indicator, click-to-hide toggling, plain ASCII `<- Files` link, and styled `<- Back to files` button on brand-new upload Done screen (`07-new-file-done-back-button.png`).
 
 ### What Was NOT Checked Yet (for the next agent)
 1. **Live idli-remote chat run on the newest scoped-vault build:** Unit tests exercise `/v1/messages` with the fake upstream and verified scope isolation + old-code restore, and Playwright verified the live gateway's browser UI. A full interactive Claude Desktop (`DISPLAY=:50`, synthetic account `e2e`) multi-collection chat run against live `idli-remote` has not yet been re-run after this final commit.
@@ -101,7 +107,7 @@ This handoff covers the full chain of changes since the slow-chat incident, culm
 Check `todos/` in priority order:
 - **`todos/p1/fuzzy-and-partial-name-matching.md`** and **`todos/p1/what-counts-as-distinctive.md`**: Review whether the implemented human-in-the-loop confirmation (`find_doubtful_pii` + `screen_doubtful_pii`), scoped vault, and 3-class model close these items or leave remaining edge cases (e.g., user-configurable custom blocklist/allowlist UI).
 - **`todos/p2/codes-in-thinking-summary.md`**: Thinking summaries can show raw codes; decide if worth rehydrating or leaving as-is.
-- **`todos/p2/cold-mask-cost.md`**: Profile cold-start masking cost on large multi-sheet workbooks (50k+ rows).
+- **`todos/p2/cold-mask-cost.md`**: Profile cold-start masking & suggestion scan cost on wide/large workbooks (e.g. a 404-column, 47-row workbook takes ~35s on first scan because `n_rows < 50` skips the low-cardinality categorical shortcut and calls GLiNER sequentially across ~350 text columns; batching columns or lowering the categorical threshold would cut this sharply).
 - **`todos/p3/README.md`**: Longer-term hardening backlog (synthetic statistical fidelity, differential privacy bounds, collection rename/delete UI).
 
 ---

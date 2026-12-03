@@ -772,8 +772,8 @@ PAGE = """<!doctype html><html><head><meta charset=utf-8><meta name=viewport con
 :root{{--bg:#1a1d21;--panel:#22262b;--gut:#2a2e34;--line:#33383f;--ink:#e8e6e1;--dim:#8b9096;--hi:#e8b26a;--hibg:rgba(232,178,106,.13);--grn:#7fbf7f}}
 *{{box-sizing:border-box}} html,body{{height:100%}}
 body{{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 -apple-system,'Segoe UI',system-ui,sans-serif;display:flex;flex-direction:column}}
-button{{font:inherit;color:var(--ink);background:none;border:1px solid var(--line);border-radius:10px;padding:8px 16px;cursor:pointer}}
-button:hover{{border-color:var(--dim)}} button.go{{border-color:var(--hi);color:var(--hi)}} button:disabled{{opacity:.5;cursor:default}}
+button,.btn{{font:inherit;color:var(--ink);background:none;border:1px solid var(--line);border-radius:10px;padding:8px 16px;cursor:pointer;display:inline-block;text-decoration:none}}
+button:hover,.btn:hover{{border-color:var(--dim)}} button.go,.btn.go{{border-color:var(--hi);color:var(--hi)}} button:disabled{{opacity:.5;cursor:default}}
 .dim{{color:var(--dim)}} code{{background:var(--panel);padding:1px 5px;border-radius:4px;color:var(--hi)}}
 #top{{display:flex;align-items:center;gap:14px;padding:12px 18px;border-bottom:1px solid var(--line);flex-wrap:wrap}}
 #top .file{{font-weight:600}} #tabs{{display:flex;gap:6px;overflow-x:auto}}
@@ -1187,7 +1187,7 @@ document.querySelector('p.dim').textContent='All done. Return to Claude.'}}catch
 
 
 def done_page(text, sub='Return to Claude.', queue=False, back_url=None):
-    back = f'<p style="margin-top:18px"><a href="{html.escape(back_url)}" style="color:var(--hi);text-decoration:none">&lt;- Back to files</a></p>' if back_url else ''
+    back = f'<p style="margin-top:20px"><a class="btn go" href="{html.escape(back_url)}">&lt;- Back to files</a></p>' if back_url else ''
     return PAGE.format(title='IO', body=f"<div class='card ok'><h1>{html.escape(text)}</h1>"
                                          f"<p class=dim>{html.escape(sub)}</p>"
                                          f"{back}</div>"
@@ -1206,7 +1206,7 @@ def handle_public(gw, h, path):
             if not secrets.compare_digest(t, meta['token']):
                 return send_html(h, 403, done_page('This link is not valid.'))
             editing = (qs.get('edit') or [''])[0] == '1'
-            drop_url = f"{gw.base_path}/drop/{parts[1]}?t={ws.drop_token()}" if editing else None
+            drop_url = f"{gw.base_path}/drop/{parts[1]}?t={ws.drop_token()}"
             if h.command == 'POST':
                 n = int(h.headers.get('Content-Length', '0') or 0)
                 if n > 1_000_000:
@@ -1236,9 +1236,9 @@ def handle_public(gw, h, path):
                     return send_html(h, 200, done_page('Choices updated.', sub='Return to Claude.',
                                                        queue=True, back_url=drop_url))
                 return send_html(h, 200, done_page('Shared with codes.', sub='Return to Claude and say "done".',
-                                                   queue=True))
+                                                   queue=True, back_url=drop_url))
             if ws.approved(parts[2]) and not editing:
-                return send_html(h, 200, done_page('Already approved.', queue=True))
+                return send_html(h, 200, done_page('Already approved.', queue=True, back_url=drop_url))
             return send_html(h, 200, consent_page(ws, parts[2], t, ws.suggestions(parts[2]),
                                                   editing=editing, drop_url=drop_url))
         if parts[0] == 'drop' and len(parts) == 2:  # /drop/<user>?t=...: the person adds a file in their browser
