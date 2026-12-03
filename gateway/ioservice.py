@@ -957,15 +957,11 @@ render();
 """
 
 
-def consent_page(ws, ds, token, sugg, n=PREVIEW_ROWS, editing=False, drop_url=None):
-    """The file as a grid. Direct IDs, free-text notes, and lat/long (donut 0.5-2 km) start hidden;
-    non-geo quasi-IDs stay visible by default with a clickable indicator so we do not over-redact."""
-    meta = ws.meta(ds)
-    sheets = []
-    geo_cols = set()
-    quasi_cols = set()
-    default_hide = set()
-    tiers = {}
+def review_defaults(ws, ds, sugg):
+    """What the review page starts with when the person has not chosen before: direct IDs, free-text notes and
+    lat/long (Donut 0.5-2 km) hidden; other quasi-IDs shown with a click-to-hide hint. The bench uses the same, so it
+    tests what a person who just clicks Share gets."""
+    geo_cols, quasi_cols, default_hide, tiers, why = set(), set(), set(), {}, {}
     for sheet, frame in ws.sheets(ds).items():
         rows = sugg.get(sheet, [])
         for c in frame.columns:
@@ -988,20 +984,33 @@ def consent_page(ws, ds, token, sugg, n=PREVIEW_ROWS, editing=False, drop_url=No
                 pass
             elif r['mask'] and not is_quasi_hint:
                 default_hide.add(c_str)
+        why[sheet] = {r['column']: (r.get('raw_reason') if r.get('raw_reason') == 'free-text' else r['reason'].lower())
+                      for r in rows if r['mask']}
+    return {'hidden': sorted(default_hide | geo_cols), 'geo': geo_cols, 'quasi': quasi_cols - geo_cols,
+            'geo_modes': {c: 'donut' for c in sorted(geo_cols)}, 'tiers': tiers, 'why': why}
+
+
+def consent_page(ws, ds, token, sugg, n=PREVIEW_ROWS, editing=False, drop_url=None):
+    """The file as a grid. Direct IDs, free-text notes, and lat/long (donut 0.5-2 km) start hidden;
+    non-geo quasi-IDs stay visible by default with a clickable indicator so we do not over-redact."""
+    meta = ws.meta(ds)
+    d = review_defaults(ws, ds, sugg)
+    geo_cols, quasi_cols, tiers = d['geo'], d['quasi'], d['tiers']
+    sheets = []
+    for sheet, frame in ws.sheets(ds).items():
         sheets.append({'name': sheet, 'columns': [str(c) for c in frame.columns], 'total': len(frame),
                        'rows': [[jsonable(v) for v in r] for r in frame.head(n).itertuples(index=False)],
-                       'why': {r['column']: (r.get('raw_reason') if r.get('raw_reason') == 'free-text' else r['reason'].lower())
-                               for r in rows if r['mask']}})
+                       'why': d['why'].get(sheet, {})})
     saved = (meta.get('consent') or {}) if editing and ws.approved(ds) else None
     if saved is not None:
         hidden = sorted(saved.get('hidden') or [])
         saved_gm = saved.get('geo_modes') or {}
         geo_modes = {c: saved_gm.get(c, 'donut') for c in sorted(geo_cols)}
     else:
-        hidden = sorted(default_hide | geo_cols)
-        geo_modes = {c: 'donut' for c in sorted(geo_cols)}
+        hidden = d['hidden']
+        geo_modes = d['geo_modes']
     data = json.dumps({'sheets': sheets, 'hidden': hidden, 'geo': sorted(geo_cols),
-                       'quasi': sorted(quasi_cols - geo_cols),
+                       'quasi': sorted(quasi_cols),
                        'geoModes': geo_modes, 'tiers': tiers},
                       ensure_ascii=False).replace('<', '\\u003c')
     back_link = f'<a href="{html.escape(drop_url)}" class=dim style="font-size:13px;text-decoration:none">&lt;- Files</a>' if drop_url else ''

@@ -1,6 +1,6 @@
 """Tier 0 and 1: one file through IO the way a person uses it, then checks that need no human.
 
-The person accepts IO's suggestions (hide what is suggested, Donut for hidden coordinates) and shares. Then
+The person accepts the review page defaults (ioservice.review_defaults) and shares. Then
 everything the model could get is collected: io_read (whole and per table), every table through io_execute, the
 catalog, and a chat message that names tables, columns, a shown value and a hidden value, coded by io's proxy.
 
@@ -79,13 +79,9 @@ def run_case(path, truth=None, chat=True, keep=None):
             return {'failures': fails, 'timings': timings, 'facts': facts}
         real = ws.sheets(ds)
         sugg, timings['suggest'] = _t(ws.suggestions, ds)
-        choice, geo = {}, {}
-        for sheet, rows in sugg.items():
-            for r in rows:
-                c = r['column']
-                choice[c] = choice.get(c, False) or bool(r['mask'])
-                if r['mask'] and ioservice.geo_kind(c, real[sheet][c]) if c in real[sheet].columns else False:
-                    geo[c] = 'donut'
+        d = ioservice.review_defaults(ws, ds, sugg)  # what the review page starts with
+        choice = {r['column']: r['column'] in d['hidden'] for rows in sugg.values() for r in rows}
+        geo = d['geo_modes']
         hidden = sorted(c for c, v in choice.items() if v)
         facts.update(sheets=len(real), cols=sum(len(f.columns) for f in real.values()),
                      rows=sum(len(f) for f in real.values()), hidden=len(hidden),

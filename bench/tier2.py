@@ -54,13 +54,9 @@ def share(path):
         raise ValueError('unreadable')
     real = ws.sheets(ds)
     sugg = ws.suggestions(ds)
-    choice, geo = {}, {}
-    for sheet, rows in sugg.items():
-        for r in rows:
-            c = r['column']
-            choice[c] = choice.get(c, False) or bool(r['mask'])
-            if r['mask'] and c in real[sheet].columns and ioservice.geo_kind(c, real[sheet][c]):
-                geo[c] = 'donut'
+    d = ioservice.review_defaults(ws, ds, sugg)  # what the review page starts with
+    choice = {r['column']: r['column'] in d['hidden'] for rows in sugg.values() for r in rows}
+    geo = d['geo_modes']
     if not ws.approved(ds):
         ws.approve(ds, choice, geo)
     tiers = ws.meta(ds)['consent'].get('tiers') or {}
