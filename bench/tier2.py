@@ -130,8 +130,11 @@ def make_question(real, choice, tiers, kind=None, rng=None, file='my file'):
         return (f'How many rows {where} have {c} = {v}?', {'kind': k, 'number': float((vals == v).sum())})
     if k == 'distinct_hidden':
         vals = _text(f[c])
+        vals = vals[vals != '']
+        # Codes are per normalised value, so 'Upper Manamboli' and 'Upper\nManamboli' share one: accept either count.
+        folded = vals.map(lambda x: ' '.join(x.split()).casefold()).nunique()
         return (f'How many different {c} values are there {where}?',
-                {'kind': k, 'number': float(vals[vals != ''].nunique())})
+                {'kind': k, 'number': float(vals.nunique()), 'number_alt': float(folded)})
     if k == 'top_hidden':
         vals = _text(f[c])
         vc = vals[vals != ''].value_counts()
@@ -141,11 +144,15 @@ def make_question(real, choice, tiers, kind=None, rng=None, file='my file'):
                 {'kind': k, 'label': str(vc.index[0]), 'number': float(vc.iloc[0])})
 
 
+WORDS = {w: i for i, w in enumerate('zero one two three four five six seven eight nine ten eleven twelve'.split())}
+
+
 def check_answer(text, answer):
     t = text.replace(',', '')
     nums = [float(x) for x in re.findall(r'-?\d+(?:\.\d+)?', t)]
-    want = answer['number']
-    ok_num = any(abs(x - want) <= max(0.5, abs(want) * 0.005) for x in nums)
+    nums += [float(WORDS[w]) for w in re.findall(r'[a-z]+', t.casefold()) if w in WORDS]
+    wants = [answer['number']] + ([answer['number_alt']] if 'number_alt' in answer else [])
+    ok_num = any(abs(x - want) <= max(0.5, abs(want) * 0.005) for x in nums for want in wants)
     ok_label = 'label' not in answer or answer['label'].casefold() in text.casefold()
     return ok_num and ok_label
 
