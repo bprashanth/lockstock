@@ -1,4 +1,4 @@
-# 2026-12-03 about 21:30 to 23:00 IST: overnight bench, checkpoint 1
+# 2026-12-03 about 21:00 to 24:00 IST: overnight bench, checkpoint 1
 
 The owner asked for one overnight run that searches for weaknesses instead of looping over the same files: tricky
 cases, find flaws, follow the directions of weakness, fix at the root, then grow the harness and look again. Stop

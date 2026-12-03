@@ -28,6 +28,8 @@ AXES = {
     'format': ['xlsx', 'xlsx', 'xlsx', 'csv'],
     'id_style': ['none', 'numeric_code', 'code_shaped'],
     'names_in_headings': ['no', 'no', 'no', 'yes'],
+    'linked_sheets': ['no', 'yes'],
+    'indic_free_text': ['no', 'yes'],
 }
 
 HEAD = {  # en, hi, mr, ta, kn
@@ -146,6 +148,15 @@ def build(ax, rng, path):
                                'Paid Rs 450 for transport', 'Training of fishermen group']) for _ in range(n)]
             visible += ['Seed kit delivered'] if 'Seed kit delivered' in rem[:150] else []
         cols.append((head('remarks'), rem))
+    if ax['indic_free_text'] == 'yes':
+        native = NATIVE.get(ax['lang']) or NATIVE['hi']
+        rem2 = [rng.choice(['{nm} से बात हुई, नंबर {p}', '{nm} ने फोन {p} पर बताया', 'पैसे मिले', 'अगले महीने फिर जाना है'])
+                .format(nm=names[i] if ax['name_style'] != 'native_script' else native[i % len(native)], p=base[i])
+                for i in range(n)]
+        for i in range(min(n, 10)):
+            if base[i] in rem2[i]:
+                private.append(base[i])
+        cols.append(('टिप्पणी 2' if ax['lang'] in ('hi', 'mr') else 'Field notes', rem2))
     # distractor
     d = ax['distractor']
     if d == 'visit_date':
@@ -199,7 +210,7 @@ def build(ax, rng, path):
                 w.writerow(['' if v is None else v for v in r])
             if ax['layout'] == 'totals':
                 w.writerow(['Total'] + [''] * (len(heads) - 1))
-        return path, private, visible
+        return path, private, visible, None
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = {'en': 'Beneficiaries', 'hi': 'लाभार्थी', 'mr': 'लाभार्थी', 'ta': 'பயனாளிகள்', 'kn': 'ಫಲಾನುಭವಿಗಳು'}[ax['lang']]
@@ -230,7 +241,7 @@ def build(ax, rng, path):
     end = r0 + len(rows)
     if lay == 'totals':
         ws.cell(end + 1, 1, 'Total')
-        ws.cell(end + 1, 5, sum(r[4] for r in rows if isinstance(r[4], (int, float))))
+        ws.cell(end + 1, 5, sum(r[4] for r in rows if len(r) > 4 and isinstance(r[4], (int, float))))
     if lay == 'stacked':
         s = end + 3
         ws.cell(s - 1, 1, 'Table 2: staff')
@@ -246,6 +257,16 @@ def build(ax, rng, path):
             nm = f'{rng.choice(FIRST)} {rng.choice(LAST)}'
             ws.cell(r0 + 1 + i, c0, nm); ws.cell(r0 + 1 + i, c0 + 1, rng.choice(['Coordinator', 'Volunteer']))
             private.append(nm)
+    join = None
+    if ax['linked_sheets'] == 'yes' and ax['format'] != 'csv':
+        key_head, key_vals = next(((h, v) for h, v in cols if h in ('UDID Number', 'School Code', 'Member No', 'Card No',
+                                   'Registration Number', 'Beneficiary ID', 'Payment ID', 'Employee ID')), cols[1])
+        vs = wb.create_sheet('Visits')
+        vs.append([key_head, 'Visit Date', 'Visits'])
+        picks = [rng.randrange(n) for _ in range(min(60, 2 * n))]
+        for i in picks:
+            vs.append([key_vals[i], f'2025-{rng.randrange(1, 13):02d}-{rng.randrange(1, 28):02d}', rng.randrange(1, 5)])
+        join = {'left': ws.title, 'right': 'Visits', 'key': key_head, 'rows': len(picks)}
     if d == 'lookup_sheet':
         lk = wb.create_sheet('_lists')
         lk.append(['villages', 'schemes', 'flags'])
@@ -253,7 +274,7 @@ def build(ax, rng, path):
             lk.append([VILLAGES[i], SCHEMES[i % len(SCHEMES)], SHORT[i % len(SHORT)]])
         visible += ['Mobile', 'Self'] if False else []
     wb.save(path)
-    return path, private, visible
+    return path, private, visible, join
 
 
 def main():
@@ -274,8 +295,9 @@ def main():
             for fx in a.fix:
                 k, v = fx.split('=', 1)
                 ax[k] = v
-            p, private, visible = build(ax, rng, d / f'{i:03d}.xlsx')
-            f.write(json.dumps({'path': str(p), 'axes': ax, 'truth': {'private': private, 'visible': visible}},
+            p, private, visible, join = build(ax, rng, d / f'{i:03d}.xlsx')
+            truth = {'private': private, 'visible': visible, **({'join': join} if join else {})}
+            f.write(json.dumps({'path': str(p), 'axes': ax, 'truth': truth},
                                ensure_ascii=False) + '\n')
     print(a.n, 'cases ->', OUT / 'cases' / f'{a.round}.jsonl')
 
