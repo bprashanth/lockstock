@@ -211,6 +211,7 @@ class Workspace:
 
     def activate_scope(self, ds, merge=False):
         """Set or extend the workspace's active_scope.json so only active collection files are hunted globally."""
+        self._sync_tiers(ds)
         target = set(self.collection_files(ds))
         if merge:
             cur = privacy.get_scope(self.root)
@@ -219,6 +220,15 @@ class Workspace:
                     return
                 target |= cur
         privacy.set_scope(self.root, sorted(target))
+
+    def _sync_tiers(self, ds):
+        """Files shared before tiers were saved with the choice: copy them from the review record once."""
+        try:
+            tiers = (self.meta(ds).get('consent') or {}).get('tiers')
+            if tiers and not privacy.get(self.root, self.file_key(ds)).get('tiers'):
+                privacy.set(self.root, self.file_key(ds), tiers=tiers)
+        except (KeyError, OSError, ValueError):
+            pass
 
     def collections(self, user, base_path=''):
         """Already-tokenized (approved) collections, newest first, for the drop page cards."""
@@ -351,8 +361,6 @@ class Workspace:
     def approve(self, ds, columns, geo_modes=None):
         """Record the person's choice, 3-class column tiers, and activate this collection's vault scope."""
         with self.lock:
-            privacy.set(self.root, self.file_key(ds), mode='mask', columns={c: bool(v) for c, v in columns.items()})
-            privacy.session_vault(self.root)  # seed every hidden cell now, so the gateway knows them all
             meta = self.meta(ds)
             sheets = self.sheets(ds)
             path = str(self.root / self.file_key(ds))
@@ -367,6 +375,10 @@ class Workspace:
                     # Direct ID wins if a column name appears on multiple sheets
                     if c_str not in tiers or t == 'direct_id':
                         tiers[c_str] = t
+            # The tiers go with the choice, so the gateway's chat vault uses the same ones the person saw.
+            privacy.set(self.root, self.file_key(ds), mode='mask', columns={c: bool(v) for c, v in columns.items()},
+                        tiers=tiers)
+            privacy.session_vault(self.root)  # seed every hidden cell now, so the gateway knows them all
             modes = {str(c): m for c, m in (geo_modes or {}).items()
                      if m in ('donut', 'synthetic') and columns.get(str(c))}
             meta['consent'] = {'policy': POLICY_VERSION, 'fingerprint': meta['fingerprint'], 'at': now(),

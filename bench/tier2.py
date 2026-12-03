@@ -1,0 +1,227 @@
+"""Tier 2: a real chat with DeepSeek through the live gateway, with this script playing Claude Desktop.
+
+The test person `bench` gets a key with a hard budget (the gateway refuses requests once it is spent). For a file,
+the script shares it the way a person accepting IO's suggestions would, asks a question whose answer pandas computes
+from the real file, runs the model's tool calls against IO's hosted tools, and checks the answer, the number of
+steps and tool errors, the time, and that no hidden value is in what left the gateway.
+
+  .venv/bin/python bench/tier2.py FILE [--question-kind top_sum|count_eq|distinct_hidden|top_hidden]
+"""
+import argparse
+import json
+import random
+import re
+import time
+import urllib.request
+from pathlib import Path
+
+import common  # noqa: F401
+import ioservice
+import pandas as pd
+
+GW = 'http://127.0.0.1:8871'
+USER = 'bench'
+MODEL = 'anthropic/claude-sonnet-5.5'
+CRED = Path.home() / '.config' / 'lockstock' / 'bench.json'
+DATA = Path.home() / 'lockstock-data' / USER
+SYSTEM = ('You are Claude in the Claude desktop app, helping someone at a non-profit with their spreadsheets. '
+          'Use the io tools to work with their files. Answer briefly, with the numbers.')
+
+
+def creds(budget=10.0):
+    if CRED.exists():
+        return json.loads(CRED.read_text())
+    import gateway
+    key, mcp = gateway.Keys().issue(USER, budget_usd=budget)
+    gateway.write_private(CRED, json.dumps({'key': key, 'mcp': mcp}))
+    return {'key': key, 'mcp': mcp}
+
+
+def post(url, body, headers=None, timeout=300):
+    req = urllib.request.Request(url, json.dumps(body).encode(), {'Content-Type': 'application/json', **(headers or {})})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, json.loads(r.read() or b'null')
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read() or b'null')
+
+
+def share(path):
+    """Add the file and accept IO's suggestions, as the person would on the review page."""
+    ws = ioservice.Workspace(DATA / 'workspace')
+    ds = ws.add(Path(path).name, Path(path).read_bytes())
+    if not ws.readable(ds):
+        raise ValueError('unreadable')
+    real = ws.sheets(ds)
+    sugg = ws.suggestions(ds)
+    choice, geo = {}, {}
+    for sheet, rows in sugg.items():
+        for r in rows:
+            c = r['column']
+            choice[c] = choice.get(c, False) or bool(r['mask'])
+            if r['mask'] and c in real[sheet].columns and ioservice.geo_kind(c, real[sheet][c]):
+                geo[c] = 'donut'
+    if not ws.approved(ds):
+        ws.approve(ds, choice, geo)
+    tiers = ws.meta(ds)['consent'].get('tiers') or {}
+    return ws, ds, real, choice, tiers
+
+
+def _num(s):
+    return pd.to_numeric(s.astype(str).str.replace(',', '').str.strip().replace('', None), errors='coerce')
+
+
+def make_question(real, choice, tiers, kind=None, rng=None):
+    """A question a person might ask, and its answer from the real file. Returns (text, answer) or None."""
+    rng = rng or random.Random(0)
+    options = []
+    for sheet, f in real.items():
+        if len(f) < 5:
+            continue
+        cols = [str(c) for c in f.columns]
+        cats = [c for c in cols if 2 <= f[c].astype(str).str.strip().replace('', None).nunique() <= 25
+                and _num(f[c]).notna().mean() < 0.5]
+        nums = [c for c in cols if _num(f[c]).notna().mean() > 0.9 and _num(f[c]).nunique() > 5 and not choice.get(c)]
+        shown_cats = [c for c in cats if not choice.get(c)]
+        hidden_cats = [c for c in cats if choice.get(c) and tiers.get(c) != 'sensitive_measure']
+        hidden_text = [c for c in cols if choice.get(c) and tiers.get(c) == 'direct_id']
+        for c in shown_cats:
+            for n in nums:
+                options.append(('top_sum', sheet, c, n))
+            options.append(('count_eq', sheet, c, None))
+        for c in hidden_text:
+            options.append(('distinct_hidden', sheet, c, None))
+        for c in hidden_cats:
+            options.append(('top_hidden', sheet, c, None))
+    if kind:
+        options = [o for o in options if o[0] == kind]
+    if not options:
+        return None
+    k, sheet, c, n = rng.choice(options)
+    f = real[sheet]
+    where = f'in the "{sheet}" sheet' if len(real) > 1 else 'in my file'
+    if k == 'top_sum':
+        g = f.assign(_n=_num(f[n]))[[c, '_n']]
+        g = g[g[c].astype(str).str.strip() != ''].groupby(c)['_n'].sum().sort_values(ascending=False)
+        if len(g) > 1 and g.iloc[0] == g.iloc[1]:
+            return None
+        return (f'Which {c} has the highest total {n} {where}? Tell me the total.',
+                {'kind': k, 'label': str(g.index[0]), 'number': float(g.iloc[0])})
+    if k == 'count_eq':
+        vals = f[c].astype(str).str.strip()
+        v = rng.choice(sorted(set(vals[vals != ''])))
+        return (f'How many rows {where} have {c} = {v}?', {'kind': k, 'number': float((vals == v).sum())})
+    if k == 'distinct_hidden':
+        vals = f[c].astype(str).str.strip()
+        return (f'How many different {c} values are there {where}?',
+                {'kind': k, 'number': float(vals[vals != ''].nunique())})
+    if k == 'top_hidden':
+        vals = f[c].astype(str).str.strip()
+        vc = vals[vals != ''].value_counts()
+        if len(vc) > 1 and vc.iloc[0] == vc.iloc[1]:
+            return None
+        return (f'Which {c} appears most often {where}, and how many times?',
+                {'kind': k, 'label': str(vc.index[0]), 'number': float(vc.iloc[0])})
+
+
+def check_answer(text, answer):
+    t = text.replace(',', '')
+    nums = [float(x) for x in re.findall(r'-?\d+(?:\.\d+)?', t)]
+    want = answer['number']
+    ok_num = any(abs(x - want) <= max(0.5, abs(want) * 0.005) for x in nums)
+    ok_label = 'label' not in answer or answer['label'].casefold() in text.casefold()
+    return ok_num and ok_label
+
+
+def chat(question, max_steps=30, timeout_s=900):
+    c = creds()
+    hdr = {'Authorization': 'Bearer ' + c['key'], 'anthropic-version': '2023-06-01'}
+    mcp = f"{GW}/mcp/{c['mcp']}"
+    _, tl = post(mcp, {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'})
+    tools = [{'name': 'mcp__io__' + t['name'], 'description': t['description'], 'input_schema': t['inputSchema']}
+             for t in tl['result']['tools']]
+    messages = [{'role': 'user', 'content': question}]
+    stats = {'model_calls': 0, 'tool_calls': 0, 'tool_errors': 0, 'in_tokens': 0, 'out_tokens': 0, 'tools': []}
+    t0 = time.time()
+    final = ''
+    for step in range(max_steps):
+        if time.time() - t0 > timeout_s:
+            stats['stopped'] = 'timeout'
+            break
+        st, resp = post(f'{GW}/v1/messages', {'model': MODEL, 'max_tokens': 4000, 'system': SYSTEM,
+                                               'tools': tools, 'messages': messages}, hdr)
+        stats['model_calls'] += 1
+        if st != 200:
+            stats['stopped'] = f'http {st}: {str(resp)[:200]}'
+            break
+        u = resp.get('usage') or {}
+        stats['in_tokens'] += u.get('input_tokens', 0) + u.get('cache_read_input_tokens', 0)
+        stats['out_tokens'] += u.get('output_tokens', 0)
+        content = resp.get('content', [])
+        messages.append({'role': 'assistant', 'content': content})
+        uses = [b for b in content if b.get('type') == 'tool_use']
+        final = '\n'.join(b.get('text', '') for b in content if b.get('type') == 'text')
+        if not uses:
+            break
+        results = []
+        for b in uses:
+            name = b['name'].removeprefix('mcp__io__')
+            stats['tool_calls'] += 1
+            _, r = post(mcp, {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call',
+                              'params': {'name': name, 'arguments': b.get('input') or {}}})
+            res = (r or {}).get('result') or {}
+            text = ''.join(x.get('text', '') for x in res.get('content', []))
+            err = bool(res.get('isError'))
+            stats['tool_errors'] += err
+            stats['tools'].append([name, json.dumps(b.get('input'), ensure_ascii=False)[:300], err, text[:200] if err else len(text)])
+            results.append({'type': 'tool_result', 'tool_use_id': b['id'], 'content': text, **({'is_error': True} if err else {})})
+        messages.append({'role': 'user', 'content': results})
+    else:
+        stats['stopped'] = 'max steps'
+    stats['seconds'] = round(time.time() - t0, 1)
+    return final, stats, messages
+
+
+def wire_leaks(real, choice, tiers, geo_cols, since):
+    """Hidden values found in request bodies the gateway sent to the model since `since` (epoch seconds)."""
+    import tier0
+    wire = DATA / 'workspace' / 'ccproxy-wire'
+    blobs = []
+    for p in wire.glob('*.json') if wire.exists() else []:
+        if p.stat().st_mtime >= since:
+            blobs.append(p.read_text().casefold())
+    blob = '\n'.join(blobs)
+    found = []
+    for sheet, f in real.items():
+        for c in f.columns:
+            c = str(c)
+            if not choice.get(c) or c in geo_cols or tiers.get(c) == 'sensitive_measure':
+                continue
+            for v in {str(x).strip() for x in f[c] if str(x).strip()}:
+                if ioservice.privacy.matched_in_text(v) and tier0._word_in(v, blob):
+                    found.append(f'{sheet}/{c}: {v[:30]!r}')
+                    break
+    return found, len(blobs)
+
+
+def run(path, kind=None, seed=0):
+    ws, ds, real, choice, tiers = share(path)
+    q = make_question(real, choice, tiers, kind, random.Random(seed))
+    if not q:
+        return {'path': str(path), 'skipped': 'no question fits'}
+    question, answer = q
+    since = time.time()
+    final, stats, _ = chat(question)
+    geo_cols = set((ws.meta(ds)['consent'].get('geo_modes') or {}))
+    leaks, n_wire = wire_leaks(real, choice, tiers, geo_cols, since)
+    return {'path': str(path), 'question': question, 'answer': answer, 'final': final[:1500],
+            'correct': check_answer(final, answer), 'leaks': leaks, 'wire_files': n_wire, **stats}
+
+
+if __name__ == '__main__':
+    ap = argparse.ArgumentParser()
+    ap.add_argument('file')
+    ap.add_argument('--question-kind')
+    ap.add_argument('--seed', type=int, default=0)
+    a = ap.parse_args()
+    print(json.dumps(run(a.file, a.question_kind, a.seed), indent=1, ensure_ascii=False, default=str))
