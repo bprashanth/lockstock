@@ -344,12 +344,15 @@ class Workspace:
                                                 is_meta_sheet=privacy._is_meta_sheet(sheet),
                                                 detected_class=r.get('detected_class'))
                 r['raw_reason'] = r['reason']
-                r['suggested_mask'] = bool(r['mask'] or ID_HEADING.search(r['column']))
+                r['suggested_mask'] = bool(r['mask'] or ID_HEADING.search(r['column']) or r['tier'] == 'direct_id')
                 if before is not None:
                     r['mask'] = r['column'] in before
                     r['reason'] = 'you hid it last time' if r['mask'] else 'you showed it last time'
                     continue
-                if not r['mask'] and ID_HEADING.search(r['column']):
+                # A direct identifier by its tier (heading or cells: PAN, UDID, account...) is suggested for hiding
+                # too: a 'PAN' column was tier direct_id but shown by default, as three heading rules disagreed
+                # (bench, 2026-12-04).
+                if not r['mask'] and (ID_HEADING.search(r['column']) or r['tier'] == 'direct_id'):
                     r['mask'], r['reason'] = True, 'identifier column heading'
                     frame1 = privacy._frame(path, sheet)[[r['column']]]
                     coded = privacy._code_frame(frame1, {r['column']: True}, PseudonymMap())
