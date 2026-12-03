@@ -142,6 +142,7 @@ class Workspace:
             except OSError:
                 return 0
         return (mt(self.root / 'privacy.json'), mt(self.root / 'vault' / 'session.json'),
+                mt(self.root / 'active_scope.json'),
                 ds and mt(self.root / 'datasets' / ds / 'meta.json'))
 
     def _cached(self, name, ds, build):
@@ -174,12 +175,13 @@ class Workspace:
     def file_key(self, ds):
         return f"datasets/{ds}/{self.meta(ds)['file']}"
 
-    def add(self, filename, data):
+    def add(self, filename, data, collection=None):
         """Store an uploaded file. The id is its fingerprint, so the same file twice is the same dataset and keeps
         its consent; a changed file is a new dataset and is asked about again."""
         name = re.sub(r'[^\w.\- ]+', '_', Path(filename).name)[:120] or 'file.xlsx'
         fp = hashlib.sha256(data).hexdigest()
         ds = fp[:12]
+        col_id = re.sub(r'[^a-zA-Z0-9_-]+', '', str(collection or ''))[:24] or ds
         d = self.root / 'datasets' / ds
         with self.lock:
             if not (d / 'meta.json').exists():
@@ -187,8 +189,61 @@ class Workspace:
                 (d / name).write_bytes(data)
                 os.chmod(d / name, 0o600)
                 privacy._write(d / 'meta.json', {'file': name, 'fingerprint': fp, 'added': now(),
+                                                 'collection': col_id,
                                                  'token': secrets.token_urlsafe(18), 'consent': None})
         return ds
+
+    def collection_files(self, ds):
+        """All approved file keys belonging to the same upload collection as ds (always including ds)."""
+        m0 = self.meta(ds)
+        cid = m0.get('collection') or ds
+        files = {self.file_key(ds)}
+        for other in self.datasets():
+            if other == ds:
+                continue
+            try:
+                m = self.meta(other)
+            except (KeyError, OSError, ValueError):
+                continue
+            if self.approved(other) and (m.get('collection') or other) == cid:
+                files.add(self.file_key(other))
+        return sorted(files)
+
+    def activate_scope(self, ds, merge=False):
+        """Set or extend the workspace's active_scope.json so only active collection files are hunted globally."""
+        target = set(self.collection_files(ds))
+        if merge:
+            cur = privacy.get_scope(self.root)
+            if cur is not None:
+                if target.issubset(cur):
+                    return
+                target |= cur
+        privacy.set_scope(self.root, sorted(target))
+
+    def collections(self, user, base_path=''):
+        """Already-tokenized (approved) collections, newest first, for the drop page cards."""
+        groups = {}
+        order = []
+        for ds in self.datasets():
+            try:
+                m = self.meta(ds)
+            except (KeyError, OSError, ValueError):
+                continue
+            if not self.approved(ds):
+                continue
+            cid = m.get('collection') or ds
+            if cid not in groups:
+                groups[cid] = []
+                order.append(cid)
+            c = m.get('consent') or {}
+            groups[cid].append({
+                'dataset': ds,
+                'file': m['file'],
+                'hidden': len(c.get('hidden') or []),
+                'at': c.get('at', ''),
+                'url': f"{base_path}/consent/{user}/{ds}?t={m['token']}&edit=1",
+            })
+        return [{'id': cid, 'files': groups[cid]} for cid in order]
 
     def readable(self, ds):
         """Whether the file opens as at least one table. One that doesn't is removed again (unless approved before),
@@ -275,6 +330,7 @@ class Workspace:
             rows = privacy.suggest(path, sheet)
             before = earlier.get(self.layout_key(frame.columns))
             for r in rows:
+                r['tier'] = privacy.column_tier(r['column'], frame[r['column']], is_meta_sheet=privacy._is_meta_sheet(sheet))
                 if before is not None:
                     r['mask'] = r['column'] in before
                     r['reason'] = 'you hid it last time' if r['mask'] else 'you showed it last time'
@@ -289,18 +345,30 @@ class Workspace:
         return out
 
     def approve(self, ds, columns, geo_modes=None):
-        """Record the person's choice: hidden columns become codes (or donut/synthetic coordinates) everywhere."""
+        """Record the person's choice, 3-class column tiers, and activate this collection's vault scope."""
         with self.lock:
             privacy.set(self.root, self.file_key(ds), mode='mask', columns={c: bool(v) for c, v in columns.items()})
             privacy.session_vault(self.root)  # seed every hidden cell now, so the gateway knows them all
             meta = self.meta(ds)
+            sheets = self.sheets(ds)
+            tiers = {}
+            for sname, frame in sheets.items():
+                is_meta = privacy._is_meta_sheet(sname)
+                for c in frame.columns:
+                    c_str = str(c)
+                    t = privacy.column_tier(c_str, frame[c], is_meta_sheet=is_meta)
+                    # Direct ID wins if a column name appears on multiple sheets
+                    if c_str not in tiers or t == 'direct_id':
+                        tiers[c_str] = t
             modes = {str(c): m for c, m in (geo_modes or {}).items()
                      if m in ('donut', 'synthetic') and columns.get(str(c))}
             meta['consent'] = {'policy': POLICY_VERSION, 'fingerprint': meta['fingerprint'], 'at': now(),
                                'hidden': sorted(c for c, v in columns.items() if v),
+                               'tiers': tiers,
                                **({'geo_modes': modes} if modes else {})}
-            meta['layouts'] = {sheet: self.layout_key(frame.columns) for sheet, frame in self.sheets(ds).items()}
+            meta['layouts'] = {sheet: self.layout_key(frame.columns) for sheet, frame in sheets.items()}
             self.save_meta(ds, meta)
+            self.activate_scope(ds, merge=False)
 
     def vault(self):
         return privacy.active_vault(self.root, privacy._session_map(self.root))
@@ -483,9 +551,11 @@ class Workspace:
         req_tables = tuple(sorted({str(t).strip().lower() for t in (tables or []) if str(t).strip()})) or None
 
         def build():
+            self.activate_scope(ds, merge=True)
             meta = self.meta(ds)
             vault = self._cached('vault', None, self.vault)
             hidden = set(meta['consent']['hidden'])
+            tiers = meta['consent'].get('tiers') or {}
             frames, synthetic, donut = self._cached('frames', ds, lambda: self.model_frames(ds))
             positions = self.positions(ds)
             total_cols = sum(len(f.columns) for f in frames.values())
@@ -502,6 +572,8 @@ class Workspace:
                     compact_cols = []
                     for c in cols:
                         col_info = {'name': c, 'excel_column': letters.get(c)}
+                        if c in tiers:
+                            col_info['tier'] = tiers[c]
                         if c in hidden and c not in synthetic and c not in donut:
                             col_info['coded'] = True
                         elif c in donut:
@@ -516,6 +588,7 @@ class Workspace:
                     sheets.append({
                         'sheet': sheet, 'table': tname, 'rows': len(frame),
                         'columns': [{'name': c, 'excel_column': letters.get(c),
+                                     **({'tier': tiers[c]} if c in tiers else {}),
                                      'coded': c in hidden and c not in synthetic and c not in donut,
                                      'synthetic': c in synthetic,
                                      **({'donut_geo': True} if c in donut else {}),
@@ -579,6 +652,7 @@ class Workspace:
         import pandas as pd
         full = privacy._session_map(self.root)
         if mask:
+            self.activate_scope(ds, merge=True)
             frames, _, _ = self._cached('frames', ds, lambda: self.model_frames(ds))
         else:
             frames = self.sheets(ds)
@@ -733,6 +807,8 @@ const esc = t => String(t ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;
 const hidden = new Set(D.hidden);
 const geoSet = new Set(D.geo || []);
 const geoModes = Object.assign({}, D.geoModes || {});
+const tiers = D.tiers || {};
+const tierLabel = t => t === 'direct_id' ? 'direct id' : t === 'sensitive_measure' ? 'sensitive measure' : 'quasi-id';
 let tab = 0, preview = null, openGeo = null;
 const letter = i => { let s = ''; i += 1; while (i) { const m = (i - 1) % 26; s = String.fromCharCode(65 + m) + s; i = (i - m - 1) / 26; } return s; };
 function closeGeo(){ openGeo = null; const pop = $('#geo-pop'); if (pop) pop.style.display = 'none'; }
@@ -774,10 +850,16 @@ function render(){
   h += '<tr class=names><th class=rn></th>' + s.columns.map((c, i) => {
     const isGeo = geoSet.has(c);
     const gmode = geoModes[c] || 'donut';
+    const tname = tierLabel(tiers[c] || 'quasi_id');
     let why = '';
     if (hidden.has(c)) {
-      why = isGeo ? (gmode === 'donut' ? 'hidden: donut (0.5-2 km) ▾' : 'hidden: synthetic ▾')
-                  : (s.why[c] ? 'hidden: ' + s.why[c] : 'hidden: you chose this');
+      if (isGeo) {
+        why = gmode === 'donut' ? 'quasi-id: donut (0.5-2 km) ▾' : 'quasi-id: synthetic ▾';
+      } else if (tiers[c] === 'sensitive_measure') {
+        why = 'sensitive measure: synthetic';
+      } else {
+        why = tname + ': ' + (s.why[c] || 'you chose this');
+      }
     } else if (isGeo) {
       why = 'location: click for options ▾';
     }
@@ -840,35 +922,51 @@ render();
 """
 
 
-def consent_page(ws, ds, token, sugg, n=PREVIEW_ROWS):
+def consent_page(ws, ds, token, sugg, n=PREVIEW_ROWS, editing=False, drop_url=None):
     """The file as a grid, like a spreadsheet. Suggested columns start hidden; location columns default to donut
-    masking (0.5-2 km) and open a Donut vs Synthetic picker on click."""
+    masking (0.5-2 km) and open a Donut vs Synthetic picker on click. When editing=True, starts from saved choices."""
     meta = ws.meta(ds)
     sheets = []
     geo_cols = set()
+    tiers = {}
     for sheet, frame in ws.sheets(ds).items():
         rows = sugg.get(sheet, [])
         for c in frame.columns:
             if geo_kind(c, frame[c]):
                 geo_cols.add(str(c))
+        for r in rows:
+            c_str = r['column']
+            t = r.get('tier') or privacy.column_tier(c_str, frame[c_str], is_meta_sheet=privacy._is_meta_sheet(sheet))
+            if c_str not in tiers or t == 'direct_id':
+                tiers[c_str] = t
         sheets.append({'name': sheet, 'columns': [str(c) for c in frame.columns], 'total': len(frame),
                        'rows': [[jsonable(v) for v in r] for r in frame.head(n).itertuples(index=False)],
                        'why': {r['column']: r['reason'].lower() for r in rows if r['mask']}})
-    hidden = sorted({r['column'] for rows in sugg.values() for r in rows if r['mask']} | geo_cols)
-    geo_modes = {c: 'donut' for c in sorted(geo_cols)}
-    data = json.dumps({'sheets': sheets, 'hidden': hidden, 'geo': sorted(geo_cols), 'geoModes': geo_modes},
+    saved = (meta.get('consent') or {}) if editing and ws.approved(ds) else None
+    if saved is not None:
+        hidden = sorted(saved.get('hidden') or [])
+        saved_gm = saved.get('geo_modes') or {}
+        geo_modes = {c: saved_gm.get(c, 'donut') for c in sorted(geo_cols)}
+    else:
+        hidden = sorted({r['column'] for rows in sugg.values() for r in rows if r['mask']} | geo_cols)
+        geo_modes = {c: 'donut' for c in sorted(geo_cols)}
+    data = json.dumps({'sheets': sheets, 'hidden': hidden, 'geo': sorted(geo_cols),
+                       'geoModes': geo_modes, 'tiers': tiers},
                       ensure_ascii=False).replace('<', '\\u003c')
-    body = f"""<div id=top><span class=file>{html.escape(meta['file'])}</span><div id=tabs></div><span id=mode></span></div>
+    back_link = f'<a href="{html.escape(drop_url)}" class=dim style="font-size:13px;text-decoration:none">&larr; Files</a>' if drop_url else ''
+    go_label = 'Update choices' if editing else 'Share with codes'
+    body = f"""<div id=top>{back_link}<span class=file>{html.escape(meta['file'])}</span><div id=tabs></div><span id=mode></span></div>
 <div id=grid></div><div id=geo-pop></div>
 <form id=form method=post><div id=bar><span id=note class="note dim"></span><span id=hide></span>
 <button type=button id=preview>Preview</button><button type=button id=back style="display:none">Back</button>
-<button name=action value=cancel>Cancel</button><button class=go name=action value=approve>Share with codes</button></div></form>
+<button name=action value=cancel>Cancel</button><button class=go name=action value=approve>{go_label}</button></div></form>
 <script id=data type="application/json">{data}</script><script>{REVIEW_JS}</script>
 <script>const pos=sessionStorage.getItem('ioPos'); if(pos) document.querySelector('.file').textContent+=' - file '+pos;</script>"""
     return PAGE.format(title='Review ' + html.escape(meta['file']), body=body)
 
 
-def drop_page():
+def drop_page(collections=()):
+    col_data = json.dumps(list(collections), ensure_ascii=False).replace('<', '\\u003c')
     body = """<div class=card><h1>Add spreadsheets for Claude</h1>
 <p class=dim>Excel (.xlsx) or CSV, up to 50 MB each. Next you see each one as a sheet and choose which columns the
 AI model may see. Other files in a folder are skipped.</p>
@@ -878,22 +976,83 @@ AI model may see. Other files in a folder are skipped.</p>
 <input id=d type=file webkitdirectory multiple style="display:none"></p>
 <div id=work style="display:none"><p id=step></p><div class=track><div id=fill></div></div><p id=sub class=dim></p></div>
 <div id=list style="display:none"><ul id=items></ul><p><button class=go id=review></button> <a href="" class=dim>Add more</a></p></div>
-<p id=msg class=dim></p></div>
+<p id=msg class=dim></p>
+<section id=cols style="display:none"><h2>Already tokenized</h2>
+<div id=cdrawer class=cdrawer style="display:none"></div><div id=cgrid class=cgrid></div></section></div>
+<script id=cols-data type="application/json">""" + col_data + """</script>
 <style>.track{height:6px;border-radius:3px;background:var(--panel);overflow:hidden;margin:6px 0 10px}
 #fill{height:100%;width:0;background:var(--hi);transition:width .2s}
 #fill.wait{width:30%;animation:slide 1.4s ease-in-out infinite}
 @keyframes slide{0%{margin-left:-30%}100%{margin-left:100%}} #step{margin:20px 0 0;color:var(--hi)}
-#items{padding-left:18px;line-height:1.7} #items .bad{color:var(--hi)} #pick a,#list a{color:var(--dim)}</style>
+#items{padding-left:18px;line-height:1.7} #items .bad{color:var(--hi)} #pick a,#list a{color:var(--dim)}
+#cols{margin-top:34px;padding-top:20px;border-top:1px solid var(--line)}
+#cols h2{font-size:13px;font-weight:600;color:var(--dim);text-transform:uppercase;letter-spacing:.05em;margin:0 0 18px}
+.cgrid{display:flex;flex-wrap:wrap;gap:22px;padding-top:10px}
+.cwrap{position:relative;width:132px;height:132px}
+.cwrap.multi::before{content:"";position:absolute;inset:0;border-radius:14px;border:1px solid var(--line);background:var(--bg);transform:translate(5px,-5px);z-index:1;pointer-events:none;transition:border-color .15s}
+.cwrap.multi3::after{content:"";position:absolute;inset:0;border-radius:14px;border:1px solid var(--line);background:var(--bg);transform:translate(10px,-10px);z-index:0;pointer-events:none;transition:border-color .15s}
+.cwrap.multi:hover::before,.cwrap.multi.open::before{border-color:rgba(232,178,106,.6)}
+.cwrap.multi3:hover::after,.cwrap.multi3.open::after{border-color:rgba(232,178,106,.32)}
+.ccard{position:relative;z-index:2;width:100%;height:100%;padding:12px;border-radius:14px;background:var(--panel);border:1px solid var(--line);display:flex;flex-direction:column;justify-content:space-between;text-align:left;color:var(--ink);text-decoration:none;cursor:pointer;transition:border-color .15s}
+.cwrap:hover .ccard,.cwrap.open .ccard{border-color:var(--hi)}
+.cbadge{display:inline-block;align-self:flex-start;font-size:11px;font-weight:600;color:var(--hi);background:var(--hibg);padding:2px 7px;border-radius:6px}
+.cname{font-size:13px;font-weight:500;line-height:1.3;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;word-break:break-word}
+.cmeta{font-size:11.5px;color:var(--dim)}
+.cdrawer{margin-bottom:18px;padding:12px 14px;border-radius:12px;background:var(--panel);border:1px solid var(--hi)}
+.cdrawer-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;font-size:12.5px;color:var(--dim)}
+.cdrawer ul{list-style:none;margin:0;padding:0}
+.cdrawer li{display:flex;align-items:center;justify-content:space-between;padding:6px 0;border-top:1px solid var(--line)}
+.cdrawer li:first-child{border-top:none}
+.cdrawer a.cfile{color:var(--ink);text-decoration:none;font-size:13.5px}
+.cdrawer a.cfile:hover{color:var(--hi)}
+.cdrawer button.small{padding:4px 10px;font-size:12px}</style>
 <script>
 const $=id=>document.getElementById(id);
+const esc=t=>String(t??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const zone=$('zone'), msg=$('msg'), fill=$('fill');
 const SHEET=/\\.(xlsx|xlsm|csv)$/i, MAX=50*1024*1024, ASK_ABOVE=5, LIMIT=100;
-let busy=false;
+let busy=false, openCol=null;
+const COLS=JSON.parse($('cols-data').textContent||'[]');
 sessionStorage.removeItem('ioQueue'); sessionStorage.removeItem('ioPos');
 window.addEventListener('beforeunload', e=>{ if(busy){ e.preventDefault(); e.returnValue=''; } });
-function show(step, sub){ zone.style.display='none'; $('pick').style.display='none'; $('work').style.display='';
+function renderCollections(){
+  if(!COLS.length) return;
+  $('cols').style.display='';
+  const grid=$('cgrid'), drawer=$('cdrawer');
+  grid.innerHTML=COLS.map((c,i)=>{
+    const n=c.files.length, first=c.files[0];
+    const ext=(first.file.split('.').pop()||'XLSX').toUpperCase().slice(0,4);
+    const badge=n>1 ? `${n} files` : ext;
+    const meta=n>1 ? `+ ${n-1} more` : `${first.hidden} hidden`;
+    const wcls='cwrap'+(n>1?' multi':'')+(n>2?' multi3':'')+(openCol===i?' open':'');
+    if(n===1) return `<div class="${wcls}"><a class="ccard" href="${esc(first.url)}" title="Update privacy choices for ${esc(first.file)}"><span class=cbadge>${esc(badge)}</span><span class=cname>${esc(first.file)}</span><span class=cmeta>${esc(meta)}</span></a></div>`;
+    return `<div class="${wcls}"><button type=button class="ccard" data-ci="${i}" title="View ${n} files in this collection"><span class=cbadge>${esc(badge)}</span><span class=cname>${esc(first.file)}</span><span class=cmeta>${esc(meta)}</span></button></div>`;
+  }).join('');
+  grid.querySelectorAll('button[data-ci]').forEach(b=>b.onclick=()=>{
+    const ci=+b.dataset.ci;
+    openCol = openCol===ci ? null : ci;
+    renderCollections();
+  });
+  if(openCol!==null && COLS[openCol]){
+    const c=COLS[openCol];
+    drawer.style.display='';
+    drawer.innerHTML=`<div class=cdrawer-head><span>Collection: ${c.files.length} files (click a file to update)</span><button type=button class="go small" id=rev-all>Review all ${c.files.length}</button></div>`
+      + '<ul>' + c.files.map(f=>`<li><a class=cfile href="${esc(f.url)}">${esc(f.file)}</a><span class=cmeta>${f.hidden} hidden</span></li>`).join('') + '</ul>';
+    $('rev-all').onclick=()=>{
+      const urls=c.files.map(f=>f.url);
+      sessionStorage.setItem('ioQueue', JSON.stringify(urls.slice(1).map((u,idx)=>[u, idx+2, urls.length])));
+      sessionStorage.setItem('ioPos', '1 of '+urls.length);
+      location.href=urls[0];
+    };
+  } else {
+    drawer.style.display='none';
+  }
+}
+renderCollections();
+function show(step, sub){ zone.style.display='none'; $('pick').style.display='none'; $('cols').style.display='none'; $('work').style.display='';
   $('step').textContent=step; $('sub').textContent=sub||''; }
 function reset(text){ busy=false; $('work').style.display='none'; zone.style.display=''; $('pick').style.display='';
+  if(COLS.length) $('cols').style.display='';
   msg.textContent=text||''; }
 async function dropped(dt){  // files, and the files inside dropped folders
   const entries=[...(dt.items||[])].map(i=>i.webkitGetAsEntry&&i.webkitGetAsEntry()).filter(Boolean);
@@ -919,10 +1078,11 @@ async function start(all){
   if(files.length>ASK_ABOVE && !confirm('Add '+files.length+' spreadsheets?'+(skipped+old.length?' '+(skipped+old.length)+' other files will be skipped.':'')
                                         +'\\nYou review each one before Claude sees it.')){ reset(); return }
   busy=true; msg.textContent='';
+  const batch='col-'+Math.random().toString(36).slice(2,10)+Date.now().toString(36).slice(-4);
   const results=[];
   for(let i=0;i<files.length;i++){
     const f=files[i], of=files.length>1 ? ' ('+(i+1)+' of '+files.length+')' : '';
-    try{ const [next, shared]=await upload(f, of);
+    try{ const [next, shared]=await upload(f, of, batch);
          if(shared&&files.length>1){ results.push({name:f.name, shared:true}); continue }  // reviewed before: nothing to do
          await check(f, next, of); results.push({name:f.name, next}) }
     catch(e){ results.push({name:f.name, error:e.message}) }
@@ -932,7 +1092,7 @@ async function start(all){
   if(results.length===1&&!skipped&&!old.length){ if(ready.length) location.href=ready[0]; else reset(results[0].error); return }
   summary(results, ready, skipped, old.length);
 }
-function upload(file, of){
+function upload(file, of, batch){
   return new Promise((ok, no)=>{
     if(file.size>MAX) return no(new Error('larger than 50 MB'));
     fill.className=''; fill.style.width='0';
@@ -940,6 +1100,7 @@ function upload(file, of){
     const x=new XMLHttpRequest();
     x.open('POST', location.href);
     x.setRequestHeader('X-IO-Filename', encodeURIComponent(file.name));
+    if(batch) x.setRequestHeader('X-IO-Collection', batch);
     x.upload.onprogress=e=>{ if(e.lengthComputable){ const p=Math.round(100*e.loaded/e.total);
       fill.style.width=p+'%'; $('step').textContent='Uploading '+file.name+of+': '+p+'%'; } };
     x.onerror=()=>no(new Error('upload failed; check your connection'));
@@ -992,9 +1153,11 @@ else if(sessionStorage.getItem('ioPos')){sessionStorage.removeItem('ioPos');
 document.querySelector('p.dim').textContent='That was the last file. You can close this tab and go back to Claude.'}}catch(e){}</script>"""
 
 
-def done_page(text, queue=False):
+def done_page(text, queue=False, back_url=None):
+    back = f'<p style="margin-top:18px"><a href="{html.escape(back_url)}" style="color:var(--hi);text-decoration:none">&larr; Back to files</a></p>' if back_url else ''
     return PAGE.format(title='IO', body=f"<div class='card ok'><h1>{html.escape(text)}</h1>"
-                                         "<p class=dim>You can close this tab and go back to Claude.</p></div>"
+                                         "<p class=dim>You can close this tab and go back to Claude.</p>"
+                                         f"{back}</div>"
                                          + (NEXT_JS if queue else ''))
 
 
@@ -1009,6 +1172,8 @@ def handle_public(gw, h, path):
             meta = ws.meta(parts[2])
             if not secrets.compare_digest(t, meta['token']):
                 return send_html(h, 403, done_page('This link is not valid.'))
+            editing = (qs.get('edit') or [''])[0] == '1'
+            drop_url = f"{gw.base_path}/drop/{parts[1]}?t={ws.drop_token()}" if editing else None
             if h.command == 'POST':
                 n = int(h.headers.get('Content-Length', '0') or 0)
                 if n > 1_000_000:
@@ -1023,7 +1188,8 @@ def handle_public(gw, h, path):
                     return send_json(h, 200, {'sheets': ws.preview(parts[2], hide, geo_modes=gmodes)})
                 form = parse_qs(raw)
                 if (form.get('action') or [''])[0] != 'approve':
-                    return send_html(h, 200, done_page('Nothing was shared.', queue=True))
+                    return send_html(h, 200, done_page('Nothing was changed.' if editing else 'Nothing was shared.',
+                                                       queue=True, back_url=drop_url))
                 hide = set(form.get('hide', []))
                 cols = {r['column']: (r['column'] in hide) for rows in ws.suggestions(parts[2]).values() for r in rows}
                 gmodes = {}
@@ -1033,10 +1199,12 @@ def handle_public(gw, h, path):
                         if c in cols and m in ('donut', 'synthetic'):
                             gmodes[c] = m
                 ws.approve(parts[2], cols, geo_modes=gmodes)
-                return send_html(h, 200, done_page('Shared with codes. Go back to Claude and say "done".', queue=True))
-            if ws.approved(parts[2]):
+                msg = 'Choices updated. Go back to Claude.' if editing else 'Shared with codes. Go back to Claude and say "done".'
+                return send_html(h, 200, done_page(msg, queue=True, back_url=drop_url))
+            if ws.approved(parts[2]) and not editing:
                 return send_html(h, 200, done_page('Already approved.', queue=True))
-            return send_html(h, 200, consent_page(ws, parts[2], t, ws.suggestions(parts[2])))
+            return send_html(h, 200, consent_page(ws, parts[2], t, ws.suggestions(parts[2]),
+                                                  editing=editing, drop_url=drop_url))
         if parts[0] == 'drop' and len(parts) == 2:  # /drop/<user>?t=...: the person adds a file in their browser
             ws = gw.workspace(parts[1])
             if not secrets.compare_digest(t, ws.drop_token()):
@@ -1050,12 +1218,13 @@ def handle_public(gw, h, path):
                     return send_json(h, 415, {'error': "old Excel files (.xls) can't be read yet; save it as .xlsx"})
                 if not re.search(r'\.(xlsx|xlsm|csv)$', name, re.I):
                     return send_json(h, 415, {'error': 'not an Excel or CSV file'})
-                ds = ws.add(name, h.rfile.read(n))
+                col_id = h.headers.get('X-IO-Collection') or None
+                ds = ws.add(name, h.rfile.read(n), collection=col_id)
                 if not ws.readable(ds):
                     return send_json(h, 422, {'error': "IO couldn't read it as a table"})
                 return send_json(h, 200, {'next': f"{gw.base_path}/consent/{parts[1]}/{ds}?t={ws.meta(ds)['token']}",
                                           'approved': ws.approved(ds)})
-            return send_html(h, 200, drop_page())
+            return send_html(h, 200, drop_page(ws.collections(parts[1], gw.base_path)))
         if parts[0] == 'm' and len(parts) >= 3:  # /m/<user>/<slug>/[data/<dataset>.json]?t=...
             ws = gw.workspace(parts[1])
             cookie = re.search(r'(?:^|;\s*)io_mini=([\w-]+)', h.headers.get('Cookie', ''))

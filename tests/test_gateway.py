@@ -886,6 +886,105 @@ class GatewayTest(unittest.TestCase):
                      for r in list(load_workbook(xlsx).active.iter_rows(values_only=True))[1:]]
         self.assertEqual(real_rows, pts)
 
+    def test_30_scoped_vault_three_class_and_drop_collections_edit(self):
+        """Scoped vault isolates collections in chat while preserving restore; 3-class tiers appear in UI/describe/meta;
+        drop page renders single and stacked multi-file collection cards whose click opens the edit flow."""
+        cfg_file = self.tmp / 'rohan.json'
+        subprocess.run([PY, '-I', str(ROOT / 'gateway' / 'gateway.py'), 'event-config', 'rohan', '--out', str(cfg_file)],
+                       env=self.env, check=True, capture_output=True)
+        cfg = json.loads(cfg_file.read_text())
+        key = cfg['inferenceGatewayApiKey']
+        mcp_path = cfg['managedMcpServers'][0]['url'].split(str(self.port), 1)[1]
+        tool = lambda n, a=None: json.loads(json.loads(self.req('POST', mcp_path, {'jsonrpc': '2.0', 'id': 1,
+            'method': 'tools/call', 'params': {'name': n, 'arguments': a or {}}})[2])['result']['content'][0]['text'])
+        tool('io_add_file')
+        ws = self.tmp / 'data' / 'rohan' / 'workspace'
+        t = json.loads((ws / 'drop.json').read_text())['token']
+
+        # Collection 1: single file with direct_id (Name), quasi_id (Village), sensitive_measure (Monthly income)
+        csv1 = b'Name,Village,Monthly income\nMeera Deshmukh,Alibag,42000\nSuresh Kulkarni,Ratnagiri,39000\n'
+        u1 = json.loads(self.req('POST', f'/drop/rohan?t={t}', raw=csv1, headers={'X-IO-Filename': 'survey_jan.csv'})[2])['next']
+        s, _, page1 = self.req('GET', u1)
+        self.assertEqual(s, 200)
+        d1 = json.loads(re.search(r'<script id=data type="application/json">(.*?)</script>', page1.decode(), re.S).group(1))
+        self.assertEqual(d1['tiers'], {'Name': 'direct_id', 'Village': 'quasi_id', 'Monthly income': 'sensitive_measure'})
+        self.req('POST', u1, raw=b'action=approve&hide=Name&hide=Village&hide=Monthly+income',
+                 headers={'Content-Type': 'application/x-www-form-urlencoded'})
+
+        # Capture Collection 1's vault code for Meera Deshmukh before switching scope
+        v1 = json.loads((ws / 'vault' / 'session.json').read_text())
+        meera_code = v1['forward']['meera deshmukh']
+
+        # Collection 2: 2-file batch sharing X-IO-Collection
+        csv2a = b'Name,District\nVikram Joshi,Satara\n'
+        csv2b = b'Name,Monthly income\nKavita Nair,18500\n'
+        u2a = json.loads(self.req('POST', f'/drop/rohan?t={t}', raw=csv2a,
+                                  headers={'X-IO-Filename': 'batch_a.csv', 'X-IO-Collection': 'col-batch2'})[2])['next']
+        u2b = json.loads(self.req('POST', f'/drop/rohan?t={t}', raw=csv2b,
+                                  headers={'X-IO-Filename': 'batch_b.csv', 'X-IO-Collection': 'col-batch2'})[2])['next']
+        self.req('POST', u2a, raw=b'action=approve&hide=Name&hide=District',
+                 headers={'Content-Type': 'application/x-www-form-urlencoded'})
+        self.req('POST', u2b, raw=b'action=approve&hide=Name&hide=Monthly+income',
+                 headers={'Content-Type': 'application/x-www-form-urlencoded'})
+
+        # Verify active_scope.json holds Collection 2's 2 files and excludes Collection 1
+        scope = set(json.loads((ws / 'active_scope.json').read_text())['files'])
+        self.assertEqual(len(scope), 2)
+        self.assertTrue(any(f.endswith('/batch_a.csv') for f in scope))
+        self.assertTrue(any(f.endswith('/batch_b.csv') for f in scope))
+        self.assertFalse(any(f.endswith('/survey_jan.csv') for f in scope))
+
+        # Verify describe() surfaces 3-class tiers and meta.json saved them
+        files = {f['file']: f['dataset'] for f in tool('io_files')['datasets']}
+        desc = tool('io_read', {'dataset': files['survey_jan.csv'], 'tables': ['csv']})
+        col_tiers = {c['name']: c['tier'] for c in desc['sheets'][0]['columns']}
+        self.assertEqual(col_tiers, {'Name': 'direct_id', 'Village': 'quasi_id', 'Monthly income': 'sensitive_measure'})
+        meta1 = json.loads((ws / 'datasets' / files['survey_jan.csv'] / 'meta.json').read_text())
+        self.assertEqual(meta1['consent']['tiers']['Monthly income'], 'sensitive_measure')
+
+        # Re-scope back to Collection 2 (since io_read merged survey_jan into scope above) and verify proxy isolation
+        self.req('POST', u2b + '&edit=1', raw=b'action=approve&hide=Name&hide=Monthly+income',
+                 headers={'Content-Type': 'application/x-www-form-urlencoded'})
+        SENT.clear()
+        s, _, raw = self.req('POST', '/v1/messages',
+                             {'model': 'anthropic/claude-sonnet-5.5', 'stream': False,
+                              'messages': [{'role': 'user', 'content': f'compare Alibag with Satara and check {meera_code}'}]},
+                             key=key)
+        self.assertEqual(s, 200)
+        sent_text = json.dumps(SENT[-1]['body'])
+        self.assertIn('Alibag', sent_text)     # out-of-scope Collection 1 value does NOT collide
+        self.assertNotIn('Satara', sent_text)  # active Collection 2 value IS masked
+        reply_text = json.loads(raw)['content'][0]['text']
+        self.assertIn('Meera Deshmukh', reply_text)  # old Collection 1 code STILL restores cleanly
+
+        # Verify drop page renders both collections (1 single-file card + 1 two-file stacked card)
+        s, _, drop_html = self.req('GET', f'/drop/rohan?t={t}')
+        self.assertEqual(s, 200)
+        cols = json.loads(re.search(r'<script id=cols-data type="application/json">(.*?)</script>',
+                                    drop_html.decode(), re.S).group(1))
+        sizes = sorted(len(c['files']) for c in cols)
+        self.assertEqual(sizes, [1, 2])
+        single = next(c for c in cols if len(c['files']) == 1)['files'][0]
+        self.assertIn('edit=1', single['url'])
+
+        # Click the card -> opens decision screen with saved choices, Update choices button, and <- Files link
+        s, _, edit_html = self.req('GET', single['url'])
+        self.assertEqual(s, 200)
+        eh = edit_html.decode()
+        self.assertIn('Update choices', eh)
+        self.assertIn('&larr; Files', eh)
+        ed = json.loads(re.search(r'<script id=data type="application/json">(.*?)</script>', eh, re.S).group(1))
+        self.assertEqual(set(ed['hidden']), {'Name', 'Village', 'Monthly income'})
+
+        # Update choices: unhide Village, keep Name and Monthly income hidden
+        s, _, upd_html = self.req('POST', single['url'], raw=b'action=approve&hide=Name&hide=Monthly+income',
+                                  headers={'Content-Type': 'application/x-www-form-urlencoded'})
+        self.assertEqual(s, 200)
+        self.assertIn('Choices updated', upd_html.decode())
+        self.assertIn('Back to files', upd_html.decode())
+        meta1_after = json.loads((ws / 'datasets' / files['survey_jan.csv'] / 'meta.json').read_text())
+        self.assertEqual(set(meta1_after['consent']['hidden']), {'Name', 'Monthly income'})
+
 
 
 
