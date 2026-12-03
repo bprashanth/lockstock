@@ -64,6 +64,27 @@ def _word_in(value, haystack_folded):
     return re.search(r'(?<!\w)' + re.escape(v) + r'(?!\w)', haystack_folded) is not None
 
 
+def open_values(real, choice):
+    """What the model may legitimately see as it is: headings, sheet and table names, shown cells, generic words and
+    IO's own fixed wording. Returns (normalised set, headings text)."""
+    open_norm = set(privacy.NON_DISTINCTIVE) | {normalise(w) for w in IO_WORDS}
+    for sheet, frame in real.items():
+        open_norm |= {normalise(str(sheet)), normalise(ioservice.table_name(sheet))}
+        for c in frame.columns:
+            open_norm.add(normalise(str(c)))
+            if not choice.get(str(c)):
+                open_norm |= {normalise(str(v)) for v in frame[c] if str(v).strip()}
+    heads = '\n'.join(f'{sh} {c}' for sh, fr in real.items() for c in fr.columns).casefold()
+    return open_norm, heads
+
+
+# Words in IO's own tool text and JSON keys (io_read's note, column profile keys): never a sign of a leak.
+IO_WORDS = set(re.findall(r'[A-Za-z]{3,}', ' '.join([
+    'note dataset file sheets sheet table rows columns name excel_column tier coded synthetic donut_geo numbers text',
+    'empty distinct values min max sample_rows summary_only available_tables text_examples truncated error',
+    ])))
+
+
 def run_case(path, truth=None, chat=True, keep=None):
     """path: a spreadsheet. truth (synthetic cases): {'private': [values], 'visible': [values]}.
     Returns {'failures': [...], 'timings': {...}, 'facts': {...}}."""
@@ -160,13 +181,9 @@ def run_case(path, truth=None, chat=True, keep=None):
                         fails.append({'kind': 'ident_coded', 'detail': f'catalog row {row}'})
 
         # What the model may legitimately see as it is: headings, sheet and table names, shown cells, generic words.
-        hidden_norm, open_norm = set(), set(privacy.NON_DISTINCTIVE)
-        for sheet, frame in real.items():
-            open_norm |= {normalise(str(sheet)), normalise(ioservice.table_name(sheet))}
-            for c in frame.columns:
-                open_norm.add(normalise(str(c)))
-                vals = {normalise(str(v)) for v in frame[c] if str(v).strip()}
-                (hidden_norm if choice.get(str(c)) else open_norm).update(vals)
+        open_norm, _ = open_values(real, choice)
+        hidden_norm = {normalise(str(v)) for sheet, frame in real.items() for c in frame.columns
+                       if choice.get(str(c)) for v in frame[c] if str(v).strip()}
         display = privacy._session_map(ws.root).display
         heads_blob = '\n'.join(f'{sh} {c}' for sh, fr in real.items() for c in fr.columns).casefold()
 
@@ -204,7 +221,8 @@ def run_case(path, truth=None, chat=True, keep=None):
 
         for v in facts.get('chat_shown', []):
             if coded_chat is not None and v not in coded_chat:
-                kind = 'shared' if normalise(v) in hidden_norm else 'overcoded'
+                # 'shared' when the value is hidden elsewhere, or every code in the message stands for a hidden value
+                kind = 'shared' if (normalise(v) in hidden_norm or judge(v, coded_chat) == 'shared') else 'overcoded'
                 if kind == 'shared':
                     facts['shared'] += 1
                 else:

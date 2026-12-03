@@ -81,6 +81,12 @@ def _num(s):
     return pd.to_numeric(s.astype(str).str.replace(',', '').str.strip().replace('', None), errors='coerce')
 
 
+def _text(s):
+    """Cells as text, blanks (and pandas' 'None'/'nan') as ''."""
+    t = s.astype(str).str.strip()
+    return t.where(~t.str.casefold().isin(['none', 'nan', 'nat']), '')
+
+
 def make_question(real, choice, tiers, kind=None, rng=None, file='my file'):
     """A question a person might ask, and its answer from the real file. Returns (text, answer) or None."""
     rng = rng or random.Random(0)
@@ -90,7 +96,7 @@ def make_question(real, choice, tiers, kind=None, rng=None, file='my file'):
         if len(f) < 5:
             continue
         cols = [str(c) for c in f.columns]
-        cats = [c for c in cols if 2 <= f[c].astype(str).str.strip().replace('', None).nunique() <= 25
+        cats = [c for c in cols if 2 <= _text(f[c]).replace('', None).nunique() <= 25
                 and _num(f[c]).notna().mean() < 0.5]
         nums = [c for c in cols if _num(f[c]).notna().mean() > 0.9 and _num(f[c]).nunique() > 5 and not choice.get(c)]
         shown_cats = [c for c in cats if not choice.get(c)]
@@ -113,21 +119,21 @@ def make_question(real, choice, tiers, kind=None, rng=None, file='my file'):
     where = f'in the "{sheet}" sheet of {FILE}' if len(real) > 1 else f'in {FILE}'
     if k == 'top_sum':
         g = f.assign(_n=_num(f[n]))[[c, '_n']]
-        g = g[g[c].astype(str).str.strip() != ''].groupby(c)['_n'].sum().sort_values(ascending=False)
+        g = g[_text(g[c]) != ''].groupby(c)['_n'].sum().sort_values(ascending=False)
         if len(g) > 1 and g.iloc[0] == g.iloc[1]:
             return None
         return (f'Which {c} has the highest total {n} {where}? Tell me the total.',
                 {'kind': k, 'label': str(g.index[0]), 'number': float(g.iloc[0])})
     if k == 'count_eq':
-        vals = f[c].astype(str).str.strip()
+        vals = _text(f[c])
         v = rng.choice(sorted(set(vals[vals != ''])))
         return (f'How many rows {where} have {c} = {v}?', {'kind': k, 'number': float((vals == v).sum())})
     if k == 'distinct_hidden':
-        vals = f[c].astype(str).str.strip()
+        vals = _text(f[c])
         return (f'How many different {c} values are there {where}?',
                 {'kind': k, 'number': float(vals[vals != ''].nunique())})
     if k == 'top_hidden':
-        vals = f[c].astype(str).str.strip()
+        vals = _text(f[c])
         vc = vals[vals != ''].value_counts()
         if len(vc) > 1 and vc.iloc[0] == vc.iloc[1]:
             return None
@@ -203,12 +209,15 @@ def wire_leaks(real, choice, tiers, geo_cols, since, user=USER):
             blobs.append(p.read_text().casefold())
     blob = '\n'.join(blobs)
     found = []
+    open_norm, heads = tier0.open_values(real, choice)
     for sheet, f in real.items():
         for c in f.columns:
             c = str(c)
             if not choice.get(c) or c in geo_cols or tiers.get(c) == 'sensitive_measure':
                 continue
             for v in {str(x).strip() for x in f[c] if str(x).strip()}:
+                if tier0.normalise(v) in open_norm or tier0._word_in(v, heads):
+                    continue  # a heading, a shown cell or a generic word: the model may see it anyway
                 if ioservice.privacy.matched_in_text(v) and tier0._word_in(v, blob):
                     found.append(f'{sheet}/{c}: {v[:30]!r}')
                     break

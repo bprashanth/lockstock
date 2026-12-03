@@ -6,3 +6,9 @@ IO hides the columns you choose in your spreadsheets before anything reaches the
 - **Spreadsheets are masked column by column; PDFs and pictures are not.** IO cannot redact text inside a PDF or image, so it asks for your explicit yes before sending one as-is.
 - **One clean table per tab works best.** A sheet with a title at the top and one table beneath it works well; multiple different tables stacked on the same tab may not read cleanly and are best split onto separate tabs.
 - **Hidden number columns use made-up numbers while exploring.** When you hide a numeric column (like income or amounts), the AI sees made-up numbers of the same shape so it can write queries without learning the real figures. Real numbers appear only when you open an Excel export or a published dashboard link.
+- **Column headings are not hidden.** Sheet names, column headings and file names reach the AI model as they are, so
+  it can write queries. A sheet whose headings are people's names (one column per student, say) shares those names:
+  put the names in a column instead. IO does not detect this yet.
+- **A name on its own under a heading like "Col 1" may be missed.** Single-word names ("Rahul", "Gopalben") without
+  a heading that says what they are can't be told apart from places or species, so IO may not suggest hiding them.
+  Check the review page, or give the column a heading such as "Name".
