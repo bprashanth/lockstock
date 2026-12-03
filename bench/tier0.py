@@ -14,6 +14,8 @@ Checks (each failure is {kind, detail}):
   slow          over budget: suggest 5 s, preview 1 s, approve 5 s, io_read 2 s, a query 1 s
   crash         any step raised
   hard_visible  a phone, email, Aadhaar, PAN, UPI or IFSC is in a column IO left visible (likely missed)
+  overhidden    a column hidden by default holds only small counts (no ID heading): nothing personal, and the
+                model can no longer compute with it
 """
 import json
 import re
@@ -261,6 +263,31 @@ def run_case(path, truth=None, chat=True, keep=None):
             vs = str(v)
             if vs.casefold() not in blob:
                 fails.append({'kind': 'planted_coded', 'detail': repr(vs[:40])})
+
+        # Hidden by default but only small counts: nothing personal, and the model loses the numbers.
+        for sheet, frame in real.items():
+            for c in frame.columns:
+                if not choice.get(str(c)) or str(c) in geo or re.search(r'\b(id|code|no|number|phone|mobile|pin)\b',
+                                                                       str(c), re.I):
+                    continue
+                vals = [str(v).strip() for v in frame[c] if str(v).strip()]
+                nums = [v for v in vals if re.fullmatch(r'-?\d{1,3}(\.\d+)?', v)]
+                if len(vals) >= 3 and len(nums) == len(vals):
+                    fails.append({'kind': 'overhidden', 'detail': f'{sheet}/{c}: only small numbers, hidden by default'})
+
+        # Analysis with codes: a join on a hidden key must match the same join on the real file.
+        j = truth.get('join')
+        if j and j['left'] in real and j['right'] in real:
+            lt, rt = ioservice.table_name(j['left']), ioservice.table_name(j['right'])
+            lk = next((c for c in real[j['left']].columns if str(c) == j['key']), None)
+            if lk is not None:
+                want = len(real[j['left']].merge(real[j['right']], on=j['key']))
+                try:
+                    got = ws.query(ds, f'SELECT count(*) FROM "{lt}" a JOIN "{rt}" b ON a."{j["key"]}" = b."{j["key"]}"')
+                    if got['rows'][0][0] != want:
+                        fails.append({'kind': 'join', 'detail': f'join on {j["key"]}: {got["rows"][0][0]} rows, file has {want}'})
+                except Exception as e:  # noqa: BLE001
+                    fails.append({'kind': 'join', 'detail': f'{type(e).__name__}: {str(e)[:120]}'})
 
         for step, ms in timings.items():
             budget = BUDGET_MS.get(step.replace('_table', ''))
