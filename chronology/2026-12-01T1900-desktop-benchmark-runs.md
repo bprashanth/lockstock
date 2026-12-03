@@ -29,11 +29,11 @@ Follows [2026-12-01T1800](2026-12-01T1800-owner-laptop-run-slow-and-confusing.md
 ## Found and fixed
 1. **The vault was rewritten on every request, unchanged**, and each rewrite made io's proxy re-mask the whole
    conversation (21 s for 31 messages). Lockstock's new query cache and the proxy kept setting each other off.
-   io `92f5a23c`: save only on change; a new `LINK_` code keeps the mask cache. Test fails without it.
+   io `ed308b0e`: save only on change; a new `LINK_` code keeps the mask cache. Test fails without it.
 2. **The leak check recompiled every vault value's pattern for every string** (re's cache holds 512; the vault had
-   2,233): 50-110 s per request. io `b9448912`: build once per request, one combined search, per-value only on a
+   2,233): 50-110 s per request. io `9015d4af`: build once per request, one combined search, per-value only on a
    hit. Identical results on 352 strings (118 planted leaks caught by both); 111 s → 1.7 s.
-3. **Fuzzy matching rebuilt difflib's analysis 896,000 times per page.** io `85b1572f`: one matcher per value.
+3. **Fuzzy matching rebuilt difflib's analysis 896,000 times per page.** io `23aef28e`: one matcher per value.
    Identical output on 117 texts, 1.8× faster.
 4. **Cells were cited by IO's row positions, not Excel's.** io's reader already kept the real rows and columns;
    tables now carry `_row`, and `io_read` gives each column's `excel_column` (test 22).

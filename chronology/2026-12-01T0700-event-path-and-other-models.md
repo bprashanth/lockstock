@@ -19,7 +19,7 @@ Follows [2026-12-01T0030](2026-12-01T0030-stock-desktop-poc.md). The owner asked
   - The hosted MCP connected and Claude gave the drop link. The file was dropped, reviewed and shared, and the
     answer was right (applicants_2025.xlsx: 8 cities × 25, all averages match).
   - Wire audit: 0 of 600 names, phones and emails (shots 70-93; test 16).
-- **io fix** (`../io` `f5ac3d84` on `acumen_v0`, not pushed): `privacy._redact` is ~10× faster with the same
+- **io fix** (`../io` `7a0b772e` on `acumen_v0`, not pushed): `privacy._redact` is ~10× faster with the same
   output (41 texts compared). io's 106 privacy and proxy tests pass. Before it, one 200-row file made each
   Desktop request take minutes.
 - **Repo:** `chronology/README.md`, `narrative/` opening, `docs/events.md` (the authority for events), README

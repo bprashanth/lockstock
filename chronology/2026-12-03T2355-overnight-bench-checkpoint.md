@@ -22,17 +22,17 @@ cursor's agent; budget $10.
 ## Weaknesses found and fixed at the root (io unless noted)
 | Found by | Weakness | Fix | Commit |
 |---|---|---|---|
-| corpus | Typed numeric IDs (UDID, school code) went out uncoded: the chat vault re-guessed the column as a measure | tiers saved with the choice | io a87c665a, lockstock a046dc0 |
-| corpus | Headings typed in chat were coded ('SHGs formed' -> VALUE_034, 'State Code' -> 'PLACE_003 Code') | identifiers shielded; a longer hidden value still wins | io a87c665a |
-| corpus | A UUID segment passed the Aadhaar check; coordinate decimals looked like phones | digit IDs only as whole tokens | io a87c665a |
-| corpus | Shown values ('Thane', 'Monsoon', site names) coded by the name detector in chat | detector skips shown values, and hits inside them | io 7d3cbc5f, d36f1c4b |
-| synthetic | Names under नाव/नाम/ಹೆಸರು/பெயர் headings and ALL-CAPS names not suggested | Indian-language headings, title case for the model, backstop | io b2777b76 |
-| corpus | Preview 36 s, io_read 25 s on a 16,000-row file: one regex of 49,000 values rebuilt 7 times | index by first word, grows with the vault | io 226c25cb |
-| corpus | A hidden id shaped like a code ('pay_86289291552') went out as it was | only this vault's codes pass through | io d36f1c4b |
-| chats | A hidden 'Role' cell matched the request's "role" key: every message refused | protocol keys are structure, not content | io 8d72b6f8 |
-| chats | A typed file name set off the "is this private?" question | file names are identifiers | io 8d72b6f8 |
-| corpus | Checking a wide sheet took 10-17 s, one web call after another | columns classified eight at a time (same answers) | io 4a689ccd |
-| bench | The bench hid every suggested column; the page shows quasi-identifiers | one `review_defaults` for both | lockstock 2a9356b |
+| corpus | Typed numeric IDs (UDID, school code) went out uncoded: the chat vault re-guessed the column as a measure | tiers saved with the choice | io 56b0c4cf, lockstock 564568bf |
+| corpus | Headings typed in chat were coded ('SHGs formed' -> VALUE_034, 'State Code' -> 'PLACE_003 Code') | identifiers shielded; a longer hidden value still wins | io 56b0c4cf |
+| corpus | A UUID segment passed the Aadhaar check; coordinate decimals looked like phones | digit IDs only as whole tokens | io 56b0c4cf |
+| corpus | Shown values ('Thane', 'Monsoon', site names) coded by the name detector in chat | detector skips shown values, and hits inside them | io cc565696, 111f46d4 |
+| synthetic | Names under नाव/नाम/ಹೆಸರು/பெயர் headings and ALL-CAPS names not suggested | Indian-language headings, title case for the model, backstop | io 9022818c |
+| corpus | Preview 36 s, io_read 25 s on a 16,000-row file: one regex of 49,000 values rebuilt 7 times | index by first word, grows with the vault | io e39e8f48 |
+| corpus | A hidden id shaped like a code ('pay_86289291552') went out as it was | only this vault's codes pass through | io 111f46d4 |
+| chats | A hidden 'Role' cell matched the request's "role" key: every message refused | protocol keys are structure, not content | io 4b351da4 |
+| chats | A typed file name set off the "is this private?" question | file names are identifiers | io 4b351da4 |
+| corpus | Checking a wide sheet took 10-17 s, one web call after another | columns classified eight at a time (same answers) | io fc181946 |
+| bench | The bench hid every suggested column; the page shows quasi-identifiers | one `review_defaults` for both | lockstock a4196731 |
 
 ## Numbers so far
 - Corpus, committed code -> round 2: files with failures 82 -> 43; leaks 9 -> 2 (both false alarms of the check);

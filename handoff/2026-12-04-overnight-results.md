@@ -1,7 +1,7 @@
 # Overnight results: weakness search on IO, 2026-12-03 21:00 to 2026-12-04 02:30 IST
 
-**For the owner.** One run, as asked. All commits are local: lockstock `master` (12 commits from `a046dc0` to
-`d300506` plus this summary), io `acumen_v0` (14 commits from `a87c665a` to `c2c58ec1`). Nothing pushed.
+**For the owner.** One run, as asked. All commits are local: lockstock `master` (14 commits from `564568bf` to
+`7a37a0c`, plus a hash fix after declaude), io `acumen_v0` (14 commits from `56b0c4cf` to `cd21afc4`). Nothing pushed.
 
 ## How it searched
 `bench/` (see [bench/README.md](../bench/README.md)): explore real test files (351 distinct layouts in ../io and
@@ -72,9 +72,9 @@ The last fixes were single-file edge cases, so I stopped fixing and measured. Wh
   fold case and spacing. I left this as intended.
 
 ## Notes
-- One of my own fixes (5e587af, hide every direct-ID column) caused two regressions: count columns hidden as codes
+- One of my own fixes (eb6a8195, hide every direct-ID column) caused two regressions: count columns hidden as codes
   (found in the real Desktop run) and record ids hidden (found by the new over-hidden check). Both fixed at the root
-  (io 5c5a538f, lockstock f2c50cb).
+  (io 5feb5f70, lockstock d1419925).
 - codex and cursor's agent were not used.
 - The live gateway on 127.0.0.1:8871 was restarted about ten times to pick up fixes; it is running the final code.
 - Bench test people `bench`, `bench1` to `bench3`, `bench10`, `bench11`, `bench20` to `bench22`, `bench30`, `bench31`

@@ -38,7 +38,7 @@ Their screenshot and file paths were on the laptop, not here.
   and then the publish, so two prompts are likely; what the "2" on the button means wasn't seen from here.
 
 ## Fixed
-- **io** `6ade3d6c` (`acumen_v0`, not pushed): `matched_in_text` no longer matches one- or two-letter values in
+- **io** `1136786c` (`acumen_v0`, not pushed): `matched_in_text` no longer matches one- or two-letter values in
   free text, in line with `known_regex`'s existing three-character floor. Cells of hidden columns are still coded.
   The test fails without the fix. io's privacy and proxy tests (112), codex proxy (34) and desktop tests (307) pass.
   `test_chromeprofiles` fails with and without the change (it drives Chrome).

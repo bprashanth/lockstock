@@ -118,7 +118,7 @@ from 05:48 to 05:56 → a 23-minute gap → 11 more calls 06:19-06:20, ending on
    - Don't re-code the model's own earlier output (it only ever saw codes, so anything real in it came from IO's
      restore; could the proxy remember what it restored?). Privacy argument either way.
    - Coding cost: build the matchers once per vault revision, not per string; cache `describe` per dataset and vault
-     revision; compare with io `b9448912` (the same fix for the leak check).
+     revision; compare with io `9015d4af` (the same fix for the leak check).
    - `io_read` size: a summary for many-sheet workbooks and a per-sheet call, so Desktop never spills it to a file.
    - A loop breaker: IO's error text that names the cause ("NAME_1237 is a code, not a table; tables are …"), and
      a cap on repeated identical failures.

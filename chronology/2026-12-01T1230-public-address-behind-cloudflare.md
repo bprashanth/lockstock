@@ -8,7 +8,7 @@ Follows [2026-12-01T0700](2026-12-01T0700-event-path-and-other-models.md). The o
 - to make it testable from their laptop, and to use router option 4(b), since no silo testers were on.
 
 ## Done
-- **The router:** io's `muse_prefix_proxy.py` sends `/lockstock/*` to the gateway (io `55e3d169`). Restarted the
+- **The router:** io's `muse_prefix_proxy.py` sends `/lockstock/*` to the gateway (io `425e1f99`). Restarted the
   router; silo's `/v1/version` still answered afterwards.
 - **The gateway:**
   - strips the `/lockstock` prefix from `LOCKSTOCK_PUBLIC_URL`;

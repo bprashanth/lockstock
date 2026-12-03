@@ -7,18 +7,18 @@ the root, grow the harness, stop when fixes stop being real. The morning summary
 ## What the second half found
 | Found by | Weakness | Fix | Commit |
 |---|---|---|---|
-| tier 2 chats | The model wrote FROM <file name> for a CSV (table 'csv') and lost a step (5 of 63 chats) | file name works as a view of csv | lockstock 6af157c |
-| corpus | A shown 'Yerawada Ward' lost its 'Ward' to a heading 'ward'; the detector then coded 'Yerawada' | longer shown values beat headings | io c152d290 |
-| corpus | A 'PAN' column was tier direct_id but shown by default (three heading rules disagreed) | hide by tier when the tier is solid | lockstock 5e587af, narrowed in f2c50cb |
-| real Desktop review page | Hindi notes with names and phones shown by default | sentences counted by spaces; an ID inside notes is enough | io 3be8492f |
-| real Desktop | 'publish' and 'small' asked about as parts of hidden product names | ordinary lower-case words are not asked about | io 64d6859a |
-| real Desktop | 'Farmers trained' (counts) hidden as codes after 5e587af: the model could not rank villages | counts under people words are measures | io 5c5a538f |
-| real Desktop | 'Indicator' phrases hidden as names; 'No. of HH' as an ID heading | Title Case is the name model's call when it ran; 'no'/'number' alone with short values is a count | io 649238f0 |
-| corpus, over-hidden check | 5e587af also hid record ids (V001) and words under *_id/*_name ('revenue', 'base'), which then entered the chat hunt | tier rule needs a credential heading or a person heading over names | lockstock f2c50cb |
-| tier 2 chats | 'Jan Dhan' from a shown _lists column asked about as a person | shown values include lookup sheets | io 0ca7b516 |
-| corpus | 'Disha, Ward 02' (two shown values) tagged as one address | a hit made only of shown values is left alone | io c2c58ec1 |
+| tier 2 chats | The model wrote FROM <file name> for a CSV (table 'csv') and lost a step (5 of 63 chats) | file name works as a view of csv | lockstock e98902b8 |
+| corpus | A shown 'Yerawada Ward' lost its 'Ward' to a heading 'ward'; the detector then coded 'Yerawada' | longer shown values beat headings | io d0a8e3c9 |
+| corpus | A 'PAN' column was tier direct_id but shown by default (three heading rules disagreed) | hide by tier when the tier is solid | lockstock eb6a8195, narrowed in d1419925 |
+| real Desktop review page | Hindi notes with names and phones shown by default | sentences counted by spaces; an ID inside notes is enough | io 1e916399 |
+| real Desktop | 'publish' and 'small' asked about as parts of hidden product names | ordinary lower-case words are not asked about | io 2275ea3f |
+| real Desktop | 'Farmers trained' (counts) hidden as codes after eb6a8195: the model could not rank villages | counts under people words are measures | io 5feb5f70 |
+| real Desktop | 'Indicator' phrases hidden as names; 'No. of HH' as an ID heading | Title Case is the name model's call when it ran; 'no'/'number' alone with short values is a count | io a69060eb |
+| corpus, over-hidden check | eb6a8195 also hid record ids (V001) and words under *_id/*_name ('revenue', 'base'), which then entered the chat hunt | tier rule needs a credential heading or a person heading over names | lockstock d1419925 |
+| tier 2 chats | 'Jan Dhan' from a shown _lists column asked about as a person | shown values include lookup sheets | io 01ab8e46 |
+| corpus | 'Disha, Ward 02' (two shown values) tagged as one address | a hit made only of shown values is left alone | io cd21afc4 |
 
-One of the night's fixes caused a regression (5e587af hid count columns and record ids). The real Desktop run found
+One of the night's fixes caused a regression (eb6a8195 hid count columns and record ids). The real Desktop run found
 the first; the new over-hidden check and a before/after count of hidden columns found the second. Both are fixed at
 the root (column_tier, and a narrower rule), not by reverting.
 

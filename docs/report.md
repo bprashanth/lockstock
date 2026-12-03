@@ -249,7 +249,7 @@ Not covered, or not proven:
   by itself (the test Firefox ran with a custom profile). Claude then showed the person the review link, which
   worked ([44](shots/44-csv-timeout.png)). On a normal desktop the browser should open by itself: not verified.
 - **The proxy and vault are io's code**, used as they are. Their known limits (io `docs/claude-masked-sandbox.md`)
-  carry over. One fix went into io (`f5ac3d84` on `acumen_v0`, not pushed):
+  carry over. One fix went into io (`7a0b772e` on `acumen_v0`, not pushed):
   - **The problem:** fuzzy matching compared every phrase of a text with every known value. With one 200-row file
     (602 values), a single Desktop request took minutes, and the rest queued behind its lock. My earlier run of
     all 18 simulation files under one test user (6,341 values) made it worse.

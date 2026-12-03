@@ -29,7 +29,7 @@ The owner said the tester's chat is test data and may be read in full.
   `gateway.py` and the test now use `.venv`; the live gateway was restarted on it and answers `/health`.
 - **Still from io:** the privacy and file-reading code, 10 files in `io/desktop/lib` (143 KB: `ccproxy`, `privacy`,
   `privacy_engine/`, `filekit`, `maskcopy`, `wirelog`). Not copied in: privacy fixes land in io (five io commits on
-  2026-12-01) and a copy would drift. README says which io commit was tested (`6fa3f689`).
+  2026-12-01) and a copy would drift. README says which io commit was tested (`4ea7a0cf`).
 
 ## Not done
 No fix to the slow chat (owner's instruction). Nothing pushed.

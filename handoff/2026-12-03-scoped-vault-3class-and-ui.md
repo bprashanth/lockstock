@@ -62,15 +62,15 @@ This handoff covers the full chain of changes since the slow-chat incident, culm
   - Submitting (for both brand-new uploads and edits) shows a styled **`<- Back to files`** button (`a.btn.go`) on the done screen so users tokenizing multiple files in one session can jump straight back to `/drop/<user>?t=...`.
 
 ### D. Earlier Commits Included in This Branch
-- **Catalog / Code / Data separation + Performance (`cc95edc`, `dc3d36a4`):**
+- **Catalog / Code / Data separation + Performance (`69ce36bc`, `3b239e69`):**
   - Two-tier free-text vault (meta sheets `_lists` and generic words stay cell-local), cached matchers, read-only `/v1/messages/count_tokens` served locally, immutable history ledger + certified tool results, fast `io_files`, compact `io_read(tables=[...])`, schema-aware SQL errors + 3-strike loop breaker, `model_frames` synthetic-number security fix.
-- **Human-in-the-loop doubtful PII + no blind chat fuzzy (`fdf47bb`, `eff47502`, `0a73ea3a`):**
+- **Human-in-the-loop doubtful PII + no blind chat fuzzy (`ccb2186c`, `27551dde`, `f09f8869`):**
   - Removed blind fuzzy matching in `ccproxy.py` (`fuzzy=False`).
   - Added `find_doubtful_pii()` (partial names, single-word surname typos like `deakmukh` -> `Deshmukh`, fuzzy place typos, uncertain NER) + `screen_doubtful_pii()` in `gateway/gateway.py` + `pii_choices.json["allowed"]`.
   - Added `docs/LIMITATIONS.md` (linked from `README.md`) and organized `todos/` into `p1/`, `p2/`, `p3/`.
-- **Donut vs Synthetic geo picker (`854f7a3`):**
+- **Donut vs Synthetic geo picker (`7973f16c`):**
   - Lat/long columns default to Donut (0.5-2 km) with click popover to switch to Synthetic or Show.
-- **Doc hygiene (`de75906`):**
+- **Doc hygiene (`71ad9a70`):**
   - Removed tester name from all docs and filenames; replaced middle dots and em-dashes with `:` and `-`.
 
 ---
