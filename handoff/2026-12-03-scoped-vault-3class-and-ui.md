@@ -29,14 +29,14 @@ This handoff covers the full chain of changes since the slow-chat incident, culm
 ### B. 3-Class Column Model (NIST SP 800-188 / ISO 20889)
 - **How columns are classified today (2 stages):**
   - **Stage 1 - Is this column PII at all? (`privacy.suggest()` -> `classify_columns()`):** Uses **both** regex/validators (`regex_engine` for phone, email, Aadhaar, PAN, IFSC, UPI, GPS, DOB), heading/shape heuristics (`_class`, `ID_HEADING`, `_looks_like_names`, free-text detector), **and the local GLiNER NER model (`Scanner`)** sampled on column cells (`person_name`, `org`, `place`, etc.).
-  - **Stage 2 - Which of the 3 tiers is it? (`column_tier()` in `../io/desktop/lib/privacy.py`):** Currently **rules + regex + cell-shape heuristics only** (does not yet consume GLiNER's detected entity class):
+  - **Stage 2 - Which of the 3 tiers is it? (`column_tier()` in `../io/desktop/lib/privacy.py`):** Uses **GLiNER/validator `detected_class` first** (passed from `privacy.suggest()` via `classify_columns()`), then falls back to rules + regex + cell-shape heuristics when called without a scanner result:
     1. Meta sheets (`_lists`, `_about`) -> `quasi_id`.
-    2. Heading match (`_class(col)` in `person_name`/`phone`/`email`/`address`, or `_DIRECT_ID_HEADING` regex) -> `direct_id`.
-    3. Geo heading (`_GEO_HEADING`: lat/long/gps/coord) -> `quasi_id` (handled as Donut 0.5-2 km by default).
-    4. Cell-content checks (first 200 values): `_looks_like_names()` -> `direct_id`; `regex_engine` hits on >=50% of sampled cells (excluding `dob`/`gps`) -> `direct_id`; >=90% numeric/currency (`_NUM_TEXT_RE`) -> `quasi_id` if >=80% have 4+ decimal places (GPS), else `sensitive_measure`.
-    5. Measure heading (`_MEASURE_HEADING`: income, salary, amount, balance, payout, loan, etc.) -> `sensitive_measure`.
-    6. Fallback -> `quasi_id`.
-  - **Known follow-up for next agent:** Pass GLiNER's detected column class from `privacy.suggest()` into `column_tier()` so an oddly-named column (e.g. `"Beneficiary"` or `"C1"`) holding single-word or ALL-CAPS person names caught by GLiNER (`class == 'person_name'`) upgrades to `direct_id` instead of falling through to `quasi_id`.
+    2. Model/validator `detected_class`: `person_name`, `address`, `email`, `phone`, `aadhaar`, `pan`, `bank_account`, `ifsc`, `upi_id`, `ration_card`, `voter_id`, `vehicle_number`, `ssn`, `passport` -> `direct_id`; `village`, `dob`, `gps`, `caste_category`, `age`, `org`, `place` -> `quasi_id`.
+    3. Heading match (`_class(col)` in `person_name`/`phone`/`email`/`address`, or `_DIRECT_ID_HEADING` regex) -> `direct_id`.
+    4. Geo heading (`_GEO_HEADING`: lat/long/gps/coord) -> `quasi_id` (handled as Donut 0.5-2 km by default).
+    5. Cell-content checks (first 200 values): `_looks_like_names()` -> `direct_id`; `regex_engine` hits on >=50% of sampled cells (excluding `dob`/`gps`) -> `direct_id`; >=90% numeric/currency (`_NUM_TEXT_RE`) -> `quasi_id` if >=80% have 4+ decimal places (GPS), else `sensitive_measure`.
+    6. Measure heading (`_MEASURE_HEADING`: income, salary, amount, balance, payout, loan, etc.) -> `sensitive_measure`.
+    7. Fallback -> `quasi_id`.
 - **Default UI behavior per class:**
   1. `direct_id`: hidden by default with stable tokens and actively guarded.
   2. `quasi_id`: non-geo `quasi_id` columns stay **visible by default** in the Review UI with a slate `quasi-id: click to hide` indicator so users do not over-redact, while one click hides them. Lat/long columns default to **Donut geomasking (0.5-2 km)** with a click popover offering **Donut vs Synthetic vs Show**. Free-text note columns (e.g. `Field notes`) remain hidden by default because they can embed names/phones.
@@ -74,9 +74,10 @@ This handoff covers the full chain of changes since the slow-chat incident, culm
 ## 2. Verification Done
 
 ### Automated Tests (all green)
-- `lockstock`: `.venv/bin/python -m unittest tests/test_gateway.py` -> **30/30 passed**
+- `lockstock`: `.venv/bin/python -m unittest tests/test_gateway.py` -> **31/31 passed**
   - Including `test_29_lat_long_defaults_to_donut_and_supports_synthetic_mode`
   - Including `test_30_scoped_vault_three_class_and_drop_collections_edit`
+  - Including `test_31_preview_synthetic_float_no_hang_and_model_detected_tier` (regression for 2-decimal synthetic float preview infinite loop + GLiNER-detected `direct_id` tier)
 - `../io/desktop`: `(cd ../io/desktop && .venv/bin/pytest lib/test_privacy.py lib/test_ccproxy.py tests/test_minisql.py tests/test_unmask.py -q)` -> **122/122 passed**
   - Including `test_column_tier_three_class_model`
   - Including `test_scoped_vault_isolates_collections_and_keeps_full_restore`

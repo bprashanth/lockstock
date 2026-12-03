@@ -330,7 +330,9 @@ class Workspace:
             rows = privacy.suggest(path, sheet)
             before = earlier.get(self.layout_key(frame.columns))
             for r in rows:
-                r['tier'] = privacy.column_tier(r['column'], frame[r['column']], is_meta_sheet=privacy._is_meta_sheet(sheet))
+                r['tier'] = privacy.column_tier(r['column'], frame[r['column']],
+                                                is_meta_sheet=privacy._is_meta_sheet(sheet),
+                                                detected_class=r.get('detected_class'))
                 r['raw_reason'] = r['reason']
                 r['suggested_mask'] = bool(r['mask'] or ID_HEADING.search(r['column']))
                 if before is not None:
@@ -353,12 +355,15 @@ class Workspace:
             privacy.session_vault(self.root)  # seed every hidden cell now, so the gateway knows them all
             meta = self.meta(ds)
             sheets = self.sheets(ds)
+            path = str(self.root / self.file_key(ds))
             tiers = {}
             for sname, frame in sheets.items():
                 is_meta = privacy._is_meta_sheet(sname)
+                det = {r['column']: r.get('detected_class') for r in privacy.suggest(path, sname)}
                 for c in frame.columns:
                     c_str = str(c)
-                    t = privacy.column_tier(c_str, frame[c], is_meta_sheet=is_meta)
+                    t = privacy.column_tier(c_str, frame[c], is_meta_sheet=is_meta,
+                                            detected_class=det.get(c_str))
                     # Direct ID wins if a column name appears on multiple sheets
                     if c_str not in tiers or t == 'direct_id':
                         tiers[c_str] = t
@@ -506,6 +511,7 @@ class Workspace:
                 lo, hi = lo - .2 * span, hi + .2 * span
                 ints = bool((num.dropna() % 1 == 0).all())
                 dec_places = 4 if str(c) in geo_cols else 2
+                step = 1 if ints else 10 ** (-dec_places)
                 taken = {str(int(v)) if ints else str(v) for v in num.dropna()}
                 fake = []
                 for v, p0, raw in zip(num, plain, vals):
@@ -513,10 +519,10 @@ class Workspace:
                         fake.append(None if pd.isna(raw) else raw)
                         continue
                     x = int(rng.uniform(lo, hi)) if ints else round(rng.uniform(lo, hi), dec_places)
-                    while (str(int(x)) if ints else str(x)) in taken:
-                        x += 1 if ints else 0.0001
-                        if not ints:
-                            x = round(x, dec_places)
+                    for _ in range(len(taken) + 10):
+                        if (str(int(x)) if ints else str(x)) not in taken:
+                            break
+                        x = (x + step) if ints else round(x + step, dec_places)
                     if pd.isna(p0):  # was text: keep its prefix and thousands separators
                         prefix = re.match(r'^\D*', str(raw)).group()
                         x = prefix + (f'{x:,}' if ',' in str(raw) else str(x))
@@ -913,6 +919,8 @@ $('#preview').onclick = async () => {
   const b = $('#preview'); b.disabled = true; b.textContent = 'Coding...';
   try {
     const r = await fetch(location.href, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({action: 'preview', hide: [...hidden], geo_modes: geoModes})});
+    const ct = r.headers.get('content-type') || '';
+    if (!ct.includes('application/json')) throw new Error('Preview failed (HTTP ' + r.status + ')');
     const j = await r.json();
     if (!r.ok) throw new Error(j.error || 'Preview failed');
     preview = j.sheets;
@@ -1309,6 +1317,8 @@ def handle_public(gw, h, path):
             h.wfile.write(data)
             return True
     except (KeyError, FileNotFoundError, PermissionError, ValueError):
+        if h.headers.get('Content-Type', '').startswith('application/json'):
+            return send_json(h, 404, {'error': 'Not found'})
         return send_html(h, 404, done_page('Not found.'))
     return False
 

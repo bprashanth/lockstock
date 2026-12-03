@@ -994,6 +994,36 @@ class GatewayTest(unittest.TestCase):
         meta1_after = json.loads((ws / 'datasets' / files['survey_jan.csv'] / 'meta.json').read_text())
         self.assertEqual(set(meta1_after['consent']['hidden']), {'Name', 'Monthly income'})
 
+    def test_31_preview_synthetic_float_no_hang_and_model_detected_tier(self):
+        """Regression (2026-12-03): Previewing a hidden 2-decimal synthetic measure (e.g. Weight (kg)) must never
+        infinite-loop when synthetic sampling collides with an existing 2-decimal value; and GLiNER-detected
+        person_name columns with generic headings must classify as direct_id and start hidden."""
+        cfg_file = self.tmp / 'dev.json'
+        subprocess.run([PY, '-I', str(ROOT / 'gateway' / 'gateway.py'), 'event-config', 'dev', '--out', str(cfg_file)],
+                       env=self.env, check=True, capture_output=True)
+        mcp_path = json.loads(cfg_file.read_text())['managedMcpServers'][0]['url'].split(str(self.port), 1)[1]
+        json.loads(self.req('POST', mcp_path, {'jsonrpc': '2.0', 'id': 1,
+            'method': 'tools/call', 'params': {'name': 'io_add_file', 'arguments': {}}})[2])
+        t = json.loads((self.tmp / 'data' / 'dev' / 'workspace' / 'drop.json').read_text())['token']
+        # Dense 2-decimal weights (every 0.01 from 50.00 to 50.20) guarantee collision with `taken`,
+        # and generic heading "Entry" with two-word capitalized names triggers Fake GLiNER -> person_name.
+        rows = ['Entry,Weight (kg)'] + [f'Asha{chr(97 + i)} Rao,{50.00 + i * 0.01:.2f}' for i in range(21)]
+        nxt = json.loads(self.req('POST', f'/drop/dev?t={t}', raw=('\n'.join(rows) + '\n').encode(),
+                                  headers={'X-IO-Filename': 'weights.csv'})[2])['next']
+        s, _, page = self.req('GET', nxt)
+        self.assertEqual(s, 200)
+        pdata = json.loads(re.search(r'<script id=data type="application/json">(.*?)</script>', page.decode(), re.S).group(1))
+        self.assertEqual(pdata['tiers']['Entry'], 'direct_id')
+        self.assertEqual(pdata['tiers']['Weight (kg)'], 'sensitive_measure')
+        self.assertIn('Entry', pdata['hidden'])
+        # Preview with Weight (kg) hidden must finish quickly and return valid JSON with synthetic values
+        s, hdrs, d = self.req('POST', nxt,
+                              raw=json.dumps({'action': 'preview', 'hide': ['Entry', 'Weight (kg)']}).encode(),
+                              headers={'Content-Type': 'application/json'})
+        self.assertEqual(s, 200)
+        out = json.loads(d)
+        self.assertEqual(out['sheets']['csv']['synthetic'], ['Weight (kg)'])
+
 
 
 
