@@ -284,7 +284,8 @@ def screen_doubtful_pii(messages, proxy, state_file, may_warn=True):
     with proxy.lock, privacy.session_lock(proxy.data_dir):
         proxy.transformer.refresh()
         vault = proxy.transformer.vault
-        schemas = proxy.transformer.schema_terms
+        # Headings and values of shown columns are already in what the model gets: never ask about them.
+        schemas = proxy.transformer.schema_terms | getattr(proxy.transformer, 'shown_terms', set())
     scanner = privacy.Scanner()
     skip = set(allowed) | set(aliases.keys())
     hits = privacy.find_doubtful_pii(user_text, vault, scanner=scanner, schema_terms=schemas, skip=skip)
