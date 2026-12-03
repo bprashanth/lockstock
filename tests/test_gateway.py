@@ -148,7 +148,12 @@ class GatewayTest(unittest.TestCase):
             url = st['_url'].split(str(self.port), 1)[1]
             s, _, page = self.req('GET', url)
             self.assertEqual(s, 200)
-            boxes = self.suggested(page)
+            pdata = json.loads(re.search(r'<script id=data type="application/json">(.*?)</script>', page.decode(), re.S).group(1))
+            # Quasi-IDs (Village, Ward) are flagged for click-to-hide, not hidden by default; include them here
+            # so test_08..test_11 exercise full coded SQL on Village too.
+            self.assertIn('Village', pdata['quasi'])
+            self.assertNotIn('Village', pdata['hidden'])
+            boxes = pdata['hidden'] + pdata['quasi']
             form = '&'.join(['action=approve'] + ['hide=' + urllib.request.quote(b) for b in boxes])
             s, _, _ = self.req('POST', url, raw=form.encode(), headers={'Content-Type': 'application/x-www-form-urlencoded'})
             self.assertEqual(s, 200)
@@ -908,6 +913,9 @@ class GatewayTest(unittest.TestCase):
         self.assertEqual(s, 200)
         d1 = json.loads(re.search(r'<script id=data type="application/json">(.*?)</script>', page1.decode(), re.S).group(1))
         self.assertEqual(d1['tiers'], {'Name': 'direct_id', 'Village': 'quasi_id', 'Monthly income': 'sensitive_measure'})
+        # Direct ID starts hidden; quasi-id (Village) stays visible by default with a clickable quasi indicator
+        self.assertEqual(d1['hidden'], ['Name'])
+        self.assertEqual(d1['quasi'], ['Village'])
         self.req('POST', u1, raw=b'action=approve&hide=Name&hide=Village&hide=Monthly+income',
                  headers={'Content-Type': 'application/x-www-form-urlencoded'})
 
@@ -972,7 +980,8 @@ class GatewayTest(unittest.TestCase):
         self.assertEqual(s, 200)
         eh = edit_html.decode()
         self.assertIn('Update choices', eh)
-        self.assertIn('&larr; Files', eh)
+        self.assertIn('&lt;- Files', eh)
+        self.assertNotIn('&larr;', eh)
         ed = json.loads(re.search(r'<script id=data type="application/json">(.*?)</script>', eh, re.S).group(1))
         self.assertEqual(set(ed['hidden']), {'Name', 'Village', 'Monthly income'})
 
@@ -981,7 +990,7 @@ class GatewayTest(unittest.TestCase):
                                   headers={'Content-Type': 'application/x-www-form-urlencoded'})
         self.assertEqual(s, 200)
         self.assertIn('Choices updated', upd_html.decode())
-        self.assertIn('Back to files', upd_html.decode())
+        self.assertIn('&lt;- Back to files', upd_html.decode())
         meta1_after = json.loads((ws / 'datasets' / files['survey_jan.csv'] / 'meta.json').read_text())
         self.assertEqual(set(meta1_after['consent']['hidden']), {'Name', 'Monthly income'})
 

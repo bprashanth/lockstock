@@ -28,11 +28,11 @@ This handoff covers the full chain of changes since the slow-chat incident, culm
 
 ### B. 3-Class Column Model (NIST SP 800-188 / ISO 20889)
 - **Classification (`column_tier()` in `../io/desktop/lib/privacy.py`):**
-  1. `direct_id`: directly identifies a person (names, phones, emails, addresses, Aadhaar/PAN/account/IDs). Coded with stable tokens and actively guarded.
-  2. `quasi_id`: indirect/contextual attributes (village, district, org, DOB, lat/long, categories, lookup sheets like `_lists`). Lat/long columns default to **Donut geomasking (0.5-2 km)** with a click popover offering **Donut vs Synthetic vs Show**.
+  1. `direct_id`: directly identifies a person (names, phones, emails, addresses, Aadhaar/PAN/account/IDs). Hidden by default with stable tokens and actively guarded.
+  2. `quasi_id`: indirect/contextual attributes (village, district, org, DOB, category, lookup sheets like `_lists`). Non-geo `quasi_id` columns stay **visible by default** in the Review UI with a slate `quasi-id: click to hide` indicator so users do not over-redact, while one click hides them. Lat/long columns default to **Donut geomasking (0.5-2 km)** with a click popover offering **Donut vs Synthetic vs Show**. Free-text note columns (e.g. `Field notes`) remain hidden by default because they can embed names/phones.
   3. `sensitive_measure`: numeric or currency measures (income, salary, payout, balance, amount, etc.). When hidden, SQL sees synthetic numbers of matching shape (`model_frames`), exports/dashboards run on real numbers, and in scoped Lockstock mode `sensitive_measure` values stay out of global free-text hunting (`active_vault` and `proxy_vault`).
 - **Surfaced everywhere:**
-  - Review UI (`gateway/ioservice.py`): shows `direct id`, `quasi-id` (or `quasi-id: donut (0.5-2 km)` / `quasi-id: synthetic`), and `sensitive measure: synthetic`.
+  - Review UI (`gateway/ioservice.py`): crisp one-line labels and copy (no walls of text on drop/loading/review/done screens; plain `<-` links instead of Unicode arrows).
   - `meta.json`: records `consent.tiers` on approval.
   - `io_read` (`Workspace.describe()`): includes `'tier'` on every column entry.
 
@@ -100,7 +100,7 @@ Check `todos/` in priority order:
 
 ## 4. Constraints & Conventions to Keep
 
-- **Punctuation:** Never use middle dots or em-dashes anywhere in UI, docs, or replies. Use `:` and `-` instead.
+- **Punctuation & UI copy:** Never use middle dots, em-dashes, or Unicode arrow symbols anywhere in UI, docs, or replies. Use `:`, `-`, and plain `<-` instead. Keep UI copy concise (one short line; never over-explain on loading/drop/review/done screens).
 - **Privacy & Git:** Never commit real tester names, tokens, OAuth files, chat/email contents, phone numbers, or `.duckdb` files. Never touch real tester folders or `../silo-signal-desktop`. Do not stage untracked `.prompts/questions_redesign_v1.md`.
 - **Naming:** Plain words; refer to the upstream provider as `idli-remote`.
 - **Git workflow:** Commit locally only; **never push** without explicit user instruction. Keep both `lockstock` and `../io` test suites passing before committing.

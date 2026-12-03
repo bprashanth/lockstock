@@ -331,6 +331,8 @@ class Workspace:
             before = earlier.get(self.layout_key(frame.columns))
             for r in rows:
                 r['tier'] = privacy.column_tier(r['column'], frame[r['column']], is_meta_sheet=privacy._is_meta_sheet(sheet))
+                r['raw_reason'] = r['reason']
+                r['suggested_mask'] = bool(r['mask'] or ID_HEADING.search(r['column']))
                 if before is not None:
                     r['mask'] = r['column'] in before
                     r['reason'] = 'you hid it last time' if r['mask'] else 'you showed it last time'
@@ -782,6 +784,7 @@ th .why{{display:block;font-weight:400;font-size:11px;color:var(--hi)}}
 th.rn,td.rn{{position:sticky;left:0;background:var(--gut);color:var(--dim);font-size:11.5px;text-align:right;padding:6px 8px;width:48px;min-width:48px;max-width:48px;z-index:2;box-shadow:1px 0 0 var(--line)}}
 thead th.rn{{z-index:4}}
 .hid{{background:var(--hibg)}} th.hid{{color:var(--hi);background:#3a3229}} thead tr.letters th.hid{{background:#3a3229;color:var(--hi)}}
+th.qhint{{box-shadow:inset 0 -2px 0 rgba(139,179,217,.55)}} th.qhint .why{{color:#8bb3d9}}
 thead tr.names th:not(.rn):hover{{box-shadow:inset 0 -2px 0 var(--hi)}}
 td.tok{{background:var(--hibg);color:var(--hi)}}
 #bar{{display:flex;align-items:center;gap:10px;padding:12px 18px;border-top:1px solid var(--line)}}
@@ -806,6 +809,7 @@ const $ = s => document.querySelector(s);
 const esc = t => String(t ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const hidden = new Set(D.hidden);
 const geoSet = new Set(D.geo || []);
+const quasiSet = new Set(D.quasi || []);
 const geoModes = Object.assign({}, D.geoModes || {});
 const tiers = D.tiers || {};
 const tierLabel = t => t === 'direct_id' ? 'direct id' : t === 'sensitive_measure' ? 'sensitive measure' : 'quasi-id';
@@ -818,10 +822,10 @@ function showGeoMenu(col, anchor){
   const isHid = hidden.has(col);
   const mode = geoModes[col] || 'donut';
   const cur = !isHid ? 'show' : mode;
-  pop.innerHTML = `<div class=pop-head><span>Location: <b>${esc(col)}</b></span><span>choose mode</span></div>`
-    + `<button type=button class="opt ${cur === 'donut' ? 'on' : ''}" data-m="donut"><span class=opt-t>Hide: Donut mask (0.5-2 km) - default</span><span class=opt-d>Shifts each point 0.5-2 km away. Hides exact addresses while keeping regional patterns usable.</span></button>`
-    + `<button type=button class="opt ${cur === 'synthetic' ? 'on' : ''}" data-m="synthetic"><span class=opt-t>Hide: Synthetic numbers</span><span class=opt-d>Made-up coordinates of the same shape. Strongest privacy for chat; real points still appear in dashboards and exports.</span></button>`
-    + `<button type=button class="opt ${cur === 'show' ? 'on' : ''}" data-m="show"><span class=opt-t>Show real coordinates</span><span class=opt-d>Sends exact lat/long to the AI model as-is.</span></button>`;
+  pop.innerHTML = `<div class=pop-head><span>Location: <b>${esc(col)}</b></span><span>mode</span></div>`
+    + `<button type=button class="opt ${cur === 'donut' ? 'on' : ''}" data-m="donut"><span class=opt-t>Donut (0.5-2 km) - default</span><span class=opt-d>Shifts points 0.5-2 km to hide exact spots.</span></button>`
+    + `<button type=button class="opt ${cur === 'synthetic' ? 'on' : ''}" data-m="synthetic"><span class=opt-t>Synthetic numbers</span><span class=opt-d>Made-up coordinates; real points stay in exports and dashboards.</span></button>`
+    + `<button type=button class="opt ${cur === 'show' ? 'on' : ''}" data-m="show"><span class=opt-t>Show real coordinates</span><span class=opt-d>Send exact coordinates.</span></button>`;
   const r = anchor.getBoundingClientRect();
   pop.style.display = 'block';
   const left = Math.min(Math.max(12, r.left), window.innerWidth - 336);
@@ -843,27 +847,37 @@ function render(){
   $('#tabs').innerHTML = D.sheets.length > 1 ? D.sheets.map((x, i) => `<button type=button class="${i === tab ? 'on' : ''}" data-i="${i}">${esc(x.name)}</button>`).join('') : '';
   document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => { closeGeo(); tab = +b.dataset.i; render(); });
   const p = preview && preview[s.name];
-  $('#mode').innerHTML = p ? '<span style="color:var(--hi)">Preview: this is what the AI model sees</span>'
-                           : '<span class=dim>Click a column to hide or show it (location columns offer Donut vs Synthetic)</span>';
+  $('#mode').innerHTML = p ? '<span style="color:var(--hi)">Preview: what Claude sees</span>'
+                           : '<span class=dim>Click a column to hide or show it</span>';
   const cls = c => hidden.has(c) ? 'hid' : '';
   let h = '<table><thead><tr class=letters><th class=rn></th>' + s.columns.map((c, i) => `<th class="col ${cls(c)}" data-c="${i}">${letter(i)}</th>`).join('') + '</tr>';
   h += '<tr class=names><th class=rn></th>' + s.columns.map((c, i) => {
     const isGeo = geoSet.has(c);
+    const isQuasi = quasiSet.has(c);
     const gmode = geoModes[c] || 'donut';
     const tname = tierLabel(tiers[c] || 'quasi_id');
-    let why = '';
+    let why = '', hcls = cls(c);
     if (hidden.has(c)) {
       if (isGeo) {
-        why = gmode === 'donut' ? 'quasi-id: donut (0.5-2 km) ▾' : 'quasi-id: synthetic ▾';
+        why = gmode === 'donut' ? 'quasi-id: donut (0.5-2 km)' : 'quasi-id: synthetic';
       } else if (tiers[c] === 'sensitive_measure') {
         why = 'sensitive measure: synthetic';
+      } else if (s.why[c] === 'free-text') {
+        why = 'free-text: hidden';
+      } else if (tiers[c] === 'direct_id') {
+        why = 'direct id';
       } else {
-        why = tname + ': ' + (s.why[c] || 'you chose this');
+        why = tname + ': hidden';
       }
     } else if (isGeo) {
-      why = 'location: click for options ▾';
+      hcls = 'qhint';
+      why = 'location: click to hide';
+    } else if (isQuasi) {
+      hcls = 'qhint';
+      why = 'quasi-id: click to hide';
     }
-    return `<th class="${cls(c)}" data-c="${i}" title="${esc((why ? why + '. ' : '') + (isGeo ? 'Click to choose Donut mask, Synthetic numbers, or Show real coordinates' : (hidden.has(c) ? 'Click to show this column to the AI model' : 'Click to hide this column from the AI model')))}">${esc(c)}${why && !p ? `<span class=why>${esc(why)}</span>` : ''}</th>`;
+    const tip = (s.why[c] ? s.why[c] + ' - ' : '') + (isGeo ? 'Click for Donut, Synthetic, or Show' : (hidden.has(c) ? 'Click to show' : 'Click to hide'));
+    return `<th class="${hcls}" data-c="${i}" title="${esc(tip)}">${esc(c)}${why && !p ? `<span class=why>${esc(why)}</span>` : ''}</th>`;
   }).join('') + '</tr></thead><tbody>';
   const rows = p ? p.rows : s.rows;
   rows.forEach((row, ri) => {
@@ -887,18 +901,16 @@ function render(){
     render();
   });
   const here = s.columns.filter(c => hidden.has(c)).length;
-  const shown = rows.length < s.total ? `Showing the first ${rows.length} of ${s.total} rows. ` : `${s.total} rows. `;
-  const don = p && p.donut && p.donut.length ? ` Location columns (${p.donut.map(esc).join(', ')}) are donut-shifted 0.5-2 km so exact addresses stay private while regional patterns remain usable.` : '';
-  const syn = p && p.synthetic.length ? ` Hidden number columns (${p.synthetic.map(esc).join(', ')}) get made-up numbers of the same shape, so the model can write code but not learn them.` : '';
-  $('#note').innerHTML = esc(shown) + (p
-    ? 'Orange cells are codes/masked values the AI model gets instead of your values; you\'ll see your real values in Claude\'s answers.' + don + syn
-    : `<b>${here}</b> of ${s.columns.length} columns hidden on this sheet` + (hidden.size > here ? ` (${hidden.size} in the file; a column hidden on one sheet is hidden on every sheet that has it)` : '') + `. IO keeps your whole file; the AI model (an outside company) sees column names, the other columns, and codes such as <code>NAME_001</code> for the hidden ones.`);
+  const shown = rows.length < s.total ? `First ${rows.length} of ${s.total} rows` : `${s.total} rows`;
+  $('#note').innerHTML = p
+    ? esc(shown) + ' - orange cells are masked for Claude.'
+    : esc(shown) + ` - <b>${here}</b> of ${s.columns.length} columns hidden` + (hidden.size > here ? ` (${hidden.size} across file)` : '');
   $('#preview').style.display = p ? 'none' : '';
   $('#back').style.display = p ? '' : 'none';
 }
 $('#preview').onclick = async () => {
   closeGeo();
-  const b = $('#preview'); b.disabled = true; b.textContent = 'Coding…';
+  const b = $('#preview'); b.disabled = true; b.textContent = 'Coding...';
   try {
     const r = await fetch(location.href, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({action: 'preview', hide: [...hidden], geo_modes: geoModes})});
     const j = await r.json();
@@ -913,7 +925,7 @@ $('#form').onsubmit = e => {
   const go = e.submitter && e.submitter.value === 'approve';
   document.querySelectorAll('#bar button').forEach(b => b.disabled = true);
   if (go) { const k = document.createElement('input'); k.type = 'hidden'; k.name = 'action'; k.value = 'approve'; $('#form').appendChild(k);
-            $('#note').textContent = 'Coding your file. This can take a little while for a big file; keep this tab open.'; }
+            $('#note').textContent = 'Coding file...'; }
   const hInputs = [...hidden].map(c => `<input type=hidden name=hide value="${esc(c)}">`).join('');
   const gInputs = [...hidden].filter(c => geoSet.has(c)).map(c => `<input type=hidden name=geo_mode value="${esc(c + '=' + (geoModes[c] || 'donut'))}">`).join('');
   $('#hide').innerHTML = hInputs + gInputs;
@@ -923,11 +935,13 @@ render();
 
 
 def consent_page(ws, ds, token, sugg, n=PREVIEW_ROWS, editing=False, drop_url=None):
-    """The file as a grid, like a spreadsheet. Suggested columns start hidden; location columns default to donut
-    masking (0.5-2 km) and open a Donut vs Synthetic picker on click. When editing=True, starts from saved choices."""
+    """The file as a grid. Direct IDs, free-text notes, and lat/long (donut 0.5-2 km) start hidden;
+    non-geo quasi-IDs stay visible by default with a clickable indicator so we do not over-redact."""
     meta = ws.meta(ds)
     sheets = []
     geo_cols = set()
+    quasi_cols = set()
+    default_hide = set()
     tiers = {}
     for sheet, frame in ws.sheets(ds).items():
         rows = sugg.get(sheet, [])
@@ -939,21 +953,35 @@ def consent_page(ws, ds, token, sugg, n=PREVIEW_ROWS, editing=False, drop_url=No
             t = r.get('tier') or privacy.column_tier(c_str, frame[c_str], is_meta_sheet=privacy._is_meta_sheet(sheet))
             if c_str not in tiers or t == 'direct_id':
                 tiers[c_str] = t
+            reason = str(r.get('reason') or '').lower()
+            raw_reason = str(r.get('raw_reason') or reason).lower()
+            is_quasi_hint = (t == 'quasi_id' and raw_reason != 'free-text' and c_str not in geo_cols
+                             and bool(r.get('suggested_mask', r['mask'])))
+            if is_quasi_hint:
+                quasi_cols.add(c_str)
+            if reason == 'you hid it last time':
+                default_hide.add(c_str)
+            elif reason == 'you showed it last time':
+                pass
+            elif r['mask'] and not is_quasi_hint:
+                default_hide.add(c_str)
         sheets.append({'name': sheet, 'columns': [str(c) for c in frame.columns], 'total': len(frame),
                        'rows': [[jsonable(v) for v in r] for r in frame.head(n).itertuples(index=False)],
-                       'why': {r['column']: r['reason'].lower() for r in rows if r['mask']}})
+                       'why': {r['column']: (r.get('raw_reason') if r.get('raw_reason') == 'free-text' else r['reason'].lower())
+                               for r in rows if r['mask']}})
     saved = (meta.get('consent') or {}) if editing and ws.approved(ds) else None
     if saved is not None:
         hidden = sorted(saved.get('hidden') or [])
         saved_gm = saved.get('geo_modes') or {}
         geo_modes = {c: saved_gm.get(c, 'donut') for c in sorted(geo_cols)}
     else:
-        hidden = sorted({r['column'] for rows in sugg.values() for r in rows if r['mask']} | geo_cols)
+        hidden = sorted(default_hide | geo_cols)
         geo_modes = {c: 'donut' for c in sorted(geo_cols)}
     data = json.dumps({'sheets': sheets, 'hidden': hidden, 'geo': sorted(geo_cols),
+                       'quasi': sorted(quasi_cols - geo_cols),
                        'geoModes': geo_modes, 'tiers': tiers},
                       ensure_ascii=False).replace('<', '\\u003c')
-    back_link = f'<a href="{html.escape(drop_url)}" class=dim style="font-size:13px;text-decoration:none">&larr; Files</a>' if drop_url else ''
+    back_link = f'<a href="{html.escape(drop_url)}" class=dim style="font-size:13px;text-decoration:none">&lt;- Files</a>' if drop_url else ''
     go_label = 'Update choices' if editing else 'Share with codes'
     body = f"""<div id=top>{back_link}<span class=file>{html.escape(meta['file'])}</span><div id=tabs></div><span id=mode></span></div>
 <div id=grid></div><div id=geo-pop></div>
@@ -968,8 +996,7 @@ def consent_page(ws, ds, token, sugg, n=PREVIEW_ROWS, editing=False, drop_url=No
 def drop_page(collections=()):
     col_data = json.dumps(list(collections), ensure_ascii=False).replace('<', '\\u003c')
     body = """<div class=card><h1>Add spreadsheets for Claude</h1>
-<p class=dim>Excel (.xlsx) or CSV, up to 50 MB each. Next you see each one as a sheet and choose which columns the
-AI model may see. Other files in a folder are skipped.</p>
+<p class=dim>Excel (.xlsx) or CSV, up to 50 MB each.</p>
 <label id=zone><b>Drop files or a folder here</b><br><span class=dim>or click to choose files</span>
 <input id=f type=file multiple accept=".xlsx,.xlsm,.csv" style="display:none"></label>
 <p id=pick class=dim><a href=# id=folder>Choose a folder instead</a>
@@ -1036,7 +1063,7 @@ function renderCollections(){
   if(openCol!==null && COLS[openCol]){
     const c=COLS[openCol];
     drawer.style.display='';
-    drawer.innerHTML=`<div class=cdrawer-head><span>Collection: ${c.files.length} files (click a file to update)</span><button type=button class="go small" id=rev-all>Review all ${c.files.length}</button></div>`
+    drawer.innerHTML=`<div class=cdrawer-head><span>${c.files.length} files</span><button type=button class="go small" id=rev-all>Review all ${c.files.length}</button></div>`
       + '<ul>' + c.files.map(f=>`<li><a class=cfile href="${esc(f.url)}">${esc(f.file)}</a><span class=cmeta>${f.hidden} hidden</span></li>`).join('') + '</ul>';
     $('rev-all').onclick=()=>{
       const urls=c.files.map(f=>f.url);
@@ -1096,7 +1123,7 @@ function upload(file, of, batch){
   return new Promise((ok, no)=>{
     if(file.size>MAX) return no(new Error('larger than 50 MB'));
     fill.className=''; fill.style.width='0';
-    show('Uploading '+file.name+of+'…', 'Keep this tab open.');
+    show('Uploading '+file.name+of+'...', '');
     const x=new XMLHttpRequest();
     x.open('POST', location.href);
     x.setRequestHeader('X-IO-Filename', encodeURIComponent(file.name));
@@ -1112,11 +1139,10 @@ function upload(file, of, batch){
 async function check(file, next, of){
   fill.style.width=''; fill.className='wait';
   const t0=Date.now();
-  const tick=()=>show('Performing privacy checks'+of+'… '+Math.round((Date.now()-t0)/1000)+'s',
-                      file.name+'. A big file takes a minute or two. Keep this tab open.');
+  const tick=()=>show('Checking '+file.name+of+'... '+Math.round((Date.now()-t0)/1000)+'s', '');
   tick(); const timer=setInterval(tick, 1000);
-  try{ const r=await fetch(next); if(!r.ok) throw 0 }  // IO checks the columns now, so the review opens at once
-  catch(e){ throw new Error('the privacy check failed; add it again') }
+  try{ const r=await fetch(next); if(!r.ok) throw 0 }
+  catch(e){ throw new Error('check failed; try again') }
   finally{ clearInterval(timer) }
 }
 function summary(results, ready, skipped, old){
@@ -1126,7 +1152,7 @@ function summary(results, ready, skipped, old){
     if(r.error) li.className='bad'; ul.appendChild(li) }
   const notes=[];
   if(skipped) notes.push(skipped+' other file'+(skipped>1?'s':'')+' skipped');
-  if(old) notes.push(old+' old .xls file'+(old>1?'s':'')+' skipped: save them as .xlsx');
+  if(old) notes.push(old+' old .xls file'+(old>1?'s':'')+' skipped: save as .xlsx');
   msg.textContent=notes.join('. ');
   const b=$('review');
   if(!ready.length){ b.style.display='none'; return }
@@ -1147,16 +1173,15 @@ zone.ondrop=async e=>{ e.preventDefault(); zone.classList.remove('over'); start(
 # After a review: open the next file the person added in the same go, if any (kept in this tab only).
 NEXT_JS = """<script>try{const q=JSON.parse(sessionStorage.getItem('ioQueue')||'[]');
 if(q.length){const [u,i,n]=q.shift(); sessionStorage.setItem('ioQueue',JSON.stringify(q)); sessionStorage.setItem('ioPos',i+' of '+n);
-const h=document.querySelector('h1'); h.textContent=h.textContent.replace(/ Go back to Claude.*$/,'');
-document.querySelector('p.dim').textContent='Opening file '+i+' of '+n+'…'; setTimeout(()=>location.replace(u),800)}
+document.querySelector('p.dim').textContent='Opening file '+i+' of '+n+'...'; setTimeout(()=>location.replace(u),800)}
 else if(sessionStorage.getItem('ioPos')){sessionStorage.removeItem('ioPos');
-document.querySelector('p.dim').textContent='That was the last file. You can close this tab and go back to Claude.'}}catch(e){}</script>"""
+document.querySelector('p.dim').textContent='All done. Return to Claude.'}}catch(e){}</script>"""
 
 
-def done_page(text, queue=False, back_url=None):
-    back = f'<p style="margin-top:18px"><a href="{html.escape(back_url)}" style="color:var(--hi);text-decoration:none">&larr; Back to files</a></p>' if back_url else ''
+def done_page(text, sub='Return to Claude.', queue=False, back_url=None):
+    back = f'<p style="margin-top:18px"><a href="{html.escape(back_url)}" style="color:var(--hi);text-decoration:none">&lt;- Back to files</a></p>' if back_url else ''
     return PAGE.format(title='IO', body=f"<div class='card ok'><h1>{html.escape(text)}</h1>"
-                                         "<p class=dim>You can close this tab and go back to Claude.</p>"
+                                         f"<p class=dim>{html.escape(sub)}</p>"
                                          f"{back}</div>"
                                          + (NEXT_JS if queue else ''))
 
@@ -1188,7 +1213,7 @@ def handle_public(gw, h, path):
                     return send_json(h, 200, {'sheets': ws.preview(parts[2], hide, geo_modes=gmodes)})
                 form = parse_qs(raw)
                 if (form.get('action') or [''])[0] != 'approve':
-                    return send_html(h, 200, done_page('Nothing was changed.' if editing else 'Nothing was shared.',
+                    return send_html(h, 200, done_page('Nothing changed.' if editing else 'Nothing shared.',
                                                        queue=True, back_url=drop_url))
                 hide = set(form.get('hide', []))
                 cols = {r['column']: (r['column'] in hide) for rows in ws.suggestions(parts[2]).values() for r in rows}
@@ -1199,8 +1224,11 @@ def handle_public(gw, h, path):
                         if c in cols and m in ('donut', 'synthetic'):
                             gmodes[c] = m
                 ws.approve(parts[2], cols, geo_modes=gmodes)
-                msg = 'Choices updated. Go back to Claude.' if editing else 'Shared with codes. Go back to Claude and say "done".'
-                return send_html(h, 200, done_page(msg, queue=True, back_url=drop_url))
+                if editing:
+                    return send_html(h, 200, done_page('Choices updated.', sub='Return to Claude.',
+                                                       queue=True, back_url=drop_url))
+                return send_html(h, 200, done_page('Shared with codes.', sub='Return to Claude and say "done".',
+                                                   queue=True))
             if ws.approved(parts[2]) and not editing:
                 return send_html(h, 200, done_page('Already approved.', queue=True))
             return send_html(h, 200, consent_page(ws, parts[2], t, ws.suggestions(parts[2]),
