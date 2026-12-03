@@ -1076,6 +1076,54 @@ class GatewayTest(unittest.TestCase):
         qrows = tool('io_execute', {'dataset': ds, 'sql': 'SELECT "Visit Date", GPS FROM csv ORDER BY "Visit Date"'})['rows']
         self.assertEqual(qrows[0], ['2025-07-14', '18.5565, 73.8919'])
 
+    def test_33_merged_headers_and_non_english_direct_id_never_synthetic(self):
+        """Regression (2026-12-03, lipok.xlsx): 3-row merged spanning headers preserve product names (seed/pesticides)
+        in Review UI & SQL, and non-English direct_id phone columns (e.g. Marathi मोबाईल नंबर) stay pseudonym codes
+        instead of synthetic numbers."""
+        import openpyxl
+        cfg_file = self.tmp / 'kiran.json'
+        subprocess.run([PY, '-I', str(ROOT / 'gateway' / 'gateway.py'), 'event-config', 'kiran', '--out', str(cfg_file)],
+                       env=self.env, check=True, capture_output=True)
+        mcp_path = json.loads(cfg_file.read_text())['managedMcpServers'][0]['url'].split(str(self.port), 1)[1]
+        tool = lambda n, a=None: json.loads(json.loads(self.req('POST', mcp_path, {'jsonrpc': '2.0', 'id': 1,
+            'method': 'tools/call', 'params': {'name': n, 'arguments': a or {}}})[2])['result']['content'][0]['text'])
+        tool('io_add_file')
+        t = json.loads((self.tmp / 'data' / 'kiran' / 'workspace' / 'drop.json').read_text())['token']
+        xp = self.tmp / 'merged_farm.xlsx'
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = 'Survey'
+        ws['A1'] = 'Basic Info'; ws.merge_cells('A1:C1')
+        ws['D1'] = 'Farm Inputs'; ws.merge_cells('D1:G1')
+        ws['D2'] = 'seed'; ws.merge_cells('D2:E2')
+        ws['F2'] = 'pesticides'; ws.merge_cells('F2:G2')
+        for c, h in enumerate(['नाव', 'मोबाईल नंबर', 'Farming income', 'Within District', 'Expense/yr', 'Within District', 'Expense/yr'], 1):
+            ws.cell(3, c, h)
+        ws.append(['Asha Patil', '9822014477', 60000, 'Yes', 4500, 'No', 12000])
+        ws.append(['Ravi Shah', '9822014488', 180000, 'No', 6200, 'No', 15400])
+        wb.save(xp)
+
+        nxt = json.loads(self.req('POST', f'/drop/kiran?t={t}', raw=xp.read_bytes(),
+                                  headers={'X-IO-Filename': 'merged_farm.xlsx'})[2])['next']
+        s, _, page = self.req('GET', nxt)
+        self.assertEqual(s, 200)
+        pdata = json.loads(re.search(r'<script id=data type="application/json">(.*?)</script>', page.decode(), re.S).group(1))
+        cols = pdata['sheets'][0]['columns']
+        self.assertIn('Farm Inputs / pesticides / Expense/yr', cols)
+        self.assertIn('Farm Inputs / seed / Expense/yr', cols)
+        mob_col = 'Basic Info / मोबाईल नंबर'
+        inc_col = 'Basic Info / Farming income'
+        self.assertEqual(pdata['tiers'][mob_col], 'direct_id')
+        self.assertEqual(pdata['tiers'][inc_col], 'sensitive_measure')
+        # Preview with Marathi phone & Farming income hidden: phone must stay code (NOT synthetic), income synthetic
+        s, _, d = self.req('POST', nxt, raw=json.dumps({'action': 'preview', 'hide': [mob_col, inc_col]}).encode(),
+                           headers={'Content-Type': 'application/json'})
+        self.assertEqual(s, 200)
+        sh = json.loads(d)['sheets']['Survey']
+        self.assertNotIn(mob_col, sh['synthetic'])
+        self.assertIn(inc_col, sh['synthetic'])
+        self.assertNotIn('9822014477', json.dumps(sh['rows']))
+
 
 
 

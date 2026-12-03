@@ -488,12 +488,15 @@ class Workspace:
                         synthetic.add(c)
                         handled_geo.add(c)
             # 2. Hidden numeric measures (and geo columns explicitly set to 'synthetic')
+            saved_tiers = (self.meta(ds).get('consent') or {}).get('tiers') or {}
+            is_meta = privacy._is_meta_sheet(sheet)
             for c in real.columns:
                 if str(c) not in hidden or str(c) in handled_geo:
                     continue
-                # Identifier/name/place/phone columns must stay pseudonym codes (PHONE_001, PLACE_001),
-                # never synthetic numeric measures (2026-12-02: Mobile number * and 'Sahyadri Collective 02').
-                if ID_HEADING.search(str(c)) or privacy._class(str(c)) != 'value':
+                # Any direct_id (in any language, e.g. Marathi mobile number, Aadhaar, account) or non-value
+                # identifier heading must stay pseudonym codes (PHONE_001, PLACE_001), never synthetic numbers.
+                col_tier = saved_tiers.get(str(c)) or privacy.column_tier(str(c), real[c], is_meta_sheet=is_meta)
+                if col_tier == 'direct_id' or ID_HEADING.search(str(c)) or privacy._class(str(c)) != 'value':
                     continue
                 vals = real[c].replace('', None)
                 plain = pd.to_numeric(vals, errors='coerce')
