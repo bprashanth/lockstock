@@ -286,9 +286,11 @@ def screen_doubtful_pii(messages, proxy, state_file, may_warn=True):
         vault = proxy.transformer.vault
         # Headings and values of shown columns are already in what the model gets: never ask about them.
         schemas = proxy.transformer.schema_terms | getattr(proxy.transformer, 'shown_terms', set())
+        shield = getattr(proxy.transformer, 'schema_shield', None)
     scanner = privacy.Scanner()
     skip = set(allowed) | set(aliases.keys())
-    hits = privacy.find_doubtful_pii(user_text, vault, scanner=scanner, schema_terms=schemas, skip=skip)
+    hits = privacy.find_doubtful_pii(user_text, vault, scanner=scanner, schema_terms=schemas, skip=skip,
+                                     shield=shield)
     if not hits:
         return None
 

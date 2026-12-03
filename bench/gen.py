@@ -26,6 +26,8 @@ AXES = {
                    'lookup_sheet'],
     'size': ['small', 'medium', 'wide'],
     'format': ['xlsx', 'xlsx', 'xlsx', 'csv'],
+    'id_style': ['none', 'numeric_code', 'code_shaped'],
+    'names_in_headings': ['no', 'no', 'no', 'yes'],
 }
 
 HEAD = {  # en, hi, mr, ta, kn
@@ -165,6 +167,17 @@ def build(ax, rng, path):
     elif d == 'short_words':
         vals = [rng.choice(SHORT) for _ in range(n)]
         cols.append(('Registered by', vals))
+    if ax['id_style'] == 'numeric_code':
+        vals = [str(rng.randrange(10**9, 10**10) * 100 + rng.randrange(100)) for _ in range(n)]
+        cols.append((rng.choice(['UDID Number', 'School Code', 'Member No', 'Card No', 'Registration Number']), vals))
+        private += vals[:5]
+    elif ax['id_style'] == 'code_shaped':
+        vals = [f"{rng.choice(['pay', 'emp', 'HH', 'BEN'])}_{rng.randrange(10**5, 10**9)}" for _ in range(n)]
+        cols.append((rng.choice(['Beneficiary ID', 'Payment ID', 'Employee ID']), vals))
+        private += vals[:5]
+    if ax['names_in_headings'] == 'yes':  # an attendance register: one column per person
+        for nm in sorted(set(names[:6])):
+            cols.append((nm, [rng.choice(['P', 'A', 'L']) for _ in range(n)]))
     if ax['size'] == 'wide':
         for j in range(140):
             cols.append((f'Q{j + 1} score', [rng.randrange(0, 5) for _ in range(n)]))

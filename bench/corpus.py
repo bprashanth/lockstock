@@ -14,7 +14,7 @@ from pathlib import Path
 import common  # noqa: F401  (puts io and the gateway on sys.path)
 from lib import filekit as fk
 
-SKIP = re.compile(r'/(\.git|\.venv|node_modules|\.claude/worktrees|__pycache__|dist|build)/')
+SKIP = re.compile(r'/(\.git|\.venv[^/]*|site-packages|node_modules|\.claude/worktrees|__pycache__|dist|build)/')
 HEAD_KINDS = {
     'name': r'\bname\b|naam|नाम|नाव|பெயர்|ಹೆಸರು|respondent|beneficiary|farmer',
     'phone': r'phone|mobile|contact|मोबाईल|फोन|whatsapp',

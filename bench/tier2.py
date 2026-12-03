@@ -22,19 +22,33 @@ import pandas as pd
 GW = 'http://127.0.0.1:8871'
 USER = 'bench'
 MODEL = 'anthropic/claude-sonnet-5.5'
-CRED = Path.home() / '.config' / 'lockstock' / 'bench.json'
-DATA = Path.home() / 'lockstock-data' / USER
+CONFIG = Path.home() / '.config' / 'lockstock'
+DATA_ROOT = Path.home() / 'lockstock-data'
+CRED = CONFIG / 'bench.json'
+DATA = DATA_ROOT / USER
 SYSTEM = ('You are Claude in the Claude desktop app, helping someone at a non-profit with their spreadsheets. '
           'Use the io tools to work with their files. Answer briefly, with the numbers.')
 
 
-def creds(budget=10.0):
-    if CRED.exists():
-        return json.loads(CRED.read_text())
+def creds(user=USER, budget=10.0):
+    """A test person's key (the gateway refuses requests once its budget is spent)."""
+    cred = CONFIG / f'{user}.json'
+    if cred.exists():
+        return json.loads(cred.read_text())
     import gateway
-    key, mcp = gateway.Keys().issue(USER, budget_usd=budget)
-    gateway.write_private(CRED, json.dumps({'key': key, 'mcp': mcp}))
+    key, mcp = gateway.Keys().issue(user, budget_usd=budget)
+    gateway.write_private(cred, json.dumps({'key': key, 'mcp': mcp}))
     return {'key': key, 'mcp': mcp}
+
+
+def fresh(user):
+    """Empty a bench person's workspace so one chat's files never show up in the next."""
+    import shutil
+    assert user.startswith('bench'), user
+    ws = DATA_ROOT / user / 'workspace'
+    for name in ('datasets', 'vault', 'privacy.json', 'active_scope.json', 'pii_choices.json', 'ccproxy-wire'):
+        p = ws / name
+        shutil.rmtree(p, ignore_errors=True) if p.is_dir() else p.unlink(missing_ok=True)
 
 
 def post(url, body, headers=None, timeout=300):
@@ -46,9 +60,9 @@ def post(url, body, headers=None, timeout=300):
         return e.code, json.loads(e.read() or b'null')
 
 
-def share(path):
-    """Add the file and accept IO's suggestions, as the person would on the review page."""
-    ws = ioservice.Workspace(DATA / 'workspace')
+def share(path, user=USER):
+    """Add the file and accept the review page's defaults, as the person would."""
+    ws = ioservice.Workspace(DATA_ROOT / user / 'workspace')
     ds = ws.add(Path(path).name, Path(path).read_bytes())
     if not ws.readable(ds):
         raise ValueError('unreadable')
@@ -67,9 +81,10 @@ def _num(s):
     return pd.to_numeric(s.astype(str).str.replace(',', '').str.strip().replace('', None), errors='coerce')
 
 
-def make_question(real, choice, tiers, kind=None, rng=None):
+def make_question(real, choice, tiers, kind=None, rng=None, file='my file'):
     """A question a person might ask, and its answer from the real file. Returns (text, answer) or None."""
     rng = rng or random.Random(0)
+    FILE = file
     options = []
     for sheet, f in real.items():
         if len(f) < 5:
@@ -95,7 +110,7 @@ def make_question(real, choice, tiers, kind=None, rng=None):
         return None
     k, sheet, c, n = rng.choice(options)
     f = real[sheet]
-    where = f'in the "{sheet}" sheet' if len(real) > 1 else 'in my file'
+    where = f'in the "{sheet}" sheet of {FILE}' if len(real) > 1 else f'in {FILE}'
     if k == 'top_sum':
         g = f.assign(_n=_num(f[n]))[[c, '_n']]
         g = g[g[c].astype(str).str.strip() != ''].groupby(c)['_n'].sum().sort_values(ascending=False)
@@ -129,8 +144,8 @@ def check_answer(text, answer):
     return ok_num and ok_label
 
 
-def chat(question, max_steps=30, timeout_s=900):
-    c = creds()
+def chat(question, max_steps=30, timeout_s=900, user=USER):
+    c = creds(user)
     hdr = {'Authorization': 'Bearer ' + c['key'], 'anthropic-version': '2023-06-01'}
     mcp = f"{GW}/mcp/{c['mcp']}"
     _, tl = post(mcp, {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'})
@@ -178,10 +193,10 @@ def chat(question, max_steps=30, timeout_s=900):
     return final, stats, messages
 
 
-def wire_leaks(real, choice, tiers, geo_cols, since):
+def wire_leaks(real, choice, tiers, geo_cols, since, user=USER):
     """Hidden values found in request bodies the gateway sent to the model since `since` (epoch seconds)."""
     import tier0
-    wire = DATA / 'workspace' / 'ccproxy-wire'
+    wire = DATA_ROOT / user / 'workspace' / 'ccproxy-wire'
     blobs = []
     for p in wire.glob('*.json') if wire.exists() else []:
         if p.stat().st_mtime >= since:
@@ -200,16 +215,19 @@ def wire_leaks(real, choice, tiers, geo_cols, since):
     return found, len(blobs)
 
 
-def run(path, kind=None, seed=0):
-    ws, ds, real, choice, tiers = share(path)
-    q = make_question(real, choice, tiers, kind, random.Random(seed))
+def run(path, kind=None, seed=0, user=USER):
+    fresh(user)
+    ws, ds, real, choice, tiers = share(path, user)
+    q = make_question(real, choice, tiers, kind, random.Random(seed), Path(path).name)
+    if not q and kind:
+        q = make_question(real, choice, tiers, None, random.Random(seed), Path(path).name)
     if not q:
         return {'path': str(path), 'skipped': 'no question fits'}
     question, answer = q
     since = time.time()
-    final, stats, _ = chat(question)
+    final, stats, _ = chat(question, user=user)
     geo_cols = set((ws.meta(ds)['consent'].get('geo_modes') or {}))
-    leaks, n_wire = wire_leaks(real, choice, tiers, geo_cols, since)
+    leaks, n_wire = wire_leaks(real, choice, tiers, geo_cols, since, user)
     return {'path': str(path), 'question': question, 'answer': answer, 'final': final[:1500],
             'correct': check_answer(final, answer), 'leaks': leaks, 'wire_files': n_wire, **stats}
 
