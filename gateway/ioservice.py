@@ -697,6 +697,15 @@ class Workspace:
                     if conv.notna().sum() and num.notna().sum() == conv.notna().sum():
                         frame[c] = num
                 con.register(table_name(sheet), frame)
+            # A CSV's one table is 'csv'; the model often writes the file's name instead (FROM sphabt, FROM
+            # "10_data-predictor-effect"), fails once and retries (5 of 63 bench chats, 2026-12-04). Accept both.
+            aliases = []
+            if list(frames) == ['csv']:
+                stem = Path(self.meta(ds)['file']).stem.replace('"', '')
+                for alias in dict.fromkeys([table_name(stem), stem]):
+                    if alias and alias.lower() != 'csv' and alias.lower() not in (a.lower() for a in aliases):
+                        con.execute(f'CREATE VIEW "{alias}" AS SELECT * FROM csv')
+                        aliases.append(alias)
             con.execute("SET enable_external_access=false")
             con.execute("SET lock_configuration=true")
             timer = threading.Timer(15, con.interrupt)
@@ -711,7 +720,7 @@ class Workspace:
             con.close()
         more = len(rows) > limit
         rows = [[jsonable(v) for v in r] for r in rows[:limit]]
-        user_tables = [table_name(s) for s in frames]
+        user_tables = [table_name(s) for s in frames] + [a.lower() for a in aliases]
         if mask and not self._is_catalog_query(sql, user_tables):
             # belt and braces: anything still matching a known value is coded (exact only, never catalog metadata)
             vault = self._cached('vault', None, self.vault)

@@ -150,14 +150,16 @@ def check_answer(text, answer):
     return ok_num and ok_label
 
 
-def chat(question, max_steps=30, timeout_s=900, user=USER):
+def chat(question, max_steps=30, timeout_s=900, user=USER, history=None):
+    """One person turn: the question (after `history`, the messages so far) and the model's tool loop until it
+    answers. Returns (final text, stats, messages)."""
     c = creds(user)
     hdr = {'Authorization': 'Bearer ' + c['key'], 'anthropic-version': '2023-06-01'}
     mcp = f"{GW}/mcp/{c['mcp']}"
     _, tl = post(mcp, {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'})
     tools = [{'name': 'mcp__io__' + t['name'], 'description': t['description'], 'input_schema': t['inputSchema']}
              for t in tl['result']['tools']]
-    messages = [{'role': 'user', 'content': question}]
+    messages = list(history or []) + [{'role': 'user', 'content': question}]
     stats = {'model_calls': 0, 'tool_calls': 0, 'tool_errors': 0, 'in_tokens': 0, 'out_tokens': 0, 'tools': []}
     t0 = time.time()
     final = ''
@@ -248,3 +250,36 @@ if __name__ == '__main__':
     ap.add_argument('--seed', type=int, default=0)
     a = ap.parse_args()
     print(json.dumps(run(a.file, a.question_kind, a.seed), indent=1, ensure_ascii=False, default=str))
+
+
+def run_followup(path, seed=0, user=USER):
+    """Two turns: which value of a column (hidden or shown) appears most, then how many rows have the value the
+    person read in the answer, typed back as they saw it. The second answer needs the typed value to get the same
+    code as the data (the history is sent again, coded, each time)."""
+    fresh(user)
+    ws, ds, real, choice, tiers = share(path, user)
+    rng = random.Random(seed)
+    q = make_question(real, choice, tiers, 'top_hidden', rng, Path(path).name) or \
+        make_question(real, choice, tiers, 'top_sum', rng, Path(path).name)
+    if not q or 'label' not in q[1]:
+        return {'path': str(path), 'skipped': 'no question fits'}
+    q1, a1 = q
+    since = time.time()
+    f1, s1, msgs = chat(q1, user=user)
+    label = a1['label']
+    col = re.search(r'Which (.+?) (?:appears|has)', q1).group(1)
+    sheet = next(sh for sh, f in real.items() if col in [str(c) for c in f.columns])
+    vals = _text(real[sheet][col])
+    q2 = f'How many rows have {col} = {label}?'
+    a2 = {'kind': 'followup_count', 'number': float((vals == label).sum())}
+    msgs.append({'role': 'user', 'content': q2})
+    f2, s2, _ = chat(q2, user=user, history=msgs[:-1])
+    geo_cols = set((ws.meta(ds)['consent'].get('geo_modes') or {}))
+    leaks, n_wire = wire_leaks(real, choice, tiers, geo_cols, since, user)
+    return {'path': str(path), 'question': q1 + ' || ' + q2, 'answer': a2, 'final': (f1 + ' || ' + f2)[:2000],
+            'first_correct': check_answer(f1, a1), 'label_in_first': label.casefold() in f1.casefold(),
+            'correct': check_answer(f2, a2), 'hidden_column': bool(choice.get(col)), 'leaks': leaks,
+            'wire_files': n_wire, 'model_calls': s1['model_calls'] + s2['model_calls'],
+            'tool_calls': s1['tool_calls'] + s2['tool_calls'], 'tool_errors': s1['tool_errors'] + s2['tool_errors'],
+            'seconds': round(s1['seconds'] + s2['seconds'], 1), 'tools': s1['tools'] + s2['tools'],
+            **({'stopped': s1.get('stopped') or s2.get('stopped')} if (s1.get('stopped') or s2.get('stopped')) else {})}

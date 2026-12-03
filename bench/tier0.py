@@ -67,7 +67,8 @@ def _word_in(value, haystack_folded):
 def open_values(real, choice):
     """What the model may legitimately see as it is: headings, sheet and table names, shown cells, generic words and
     IO's own fixed wording. Returns (normalised set, headings text)."""
-    open_norm = set(privacy.NON_DISTINCTIVE) | {normalise(w) for w in IO_WORDS}
+    from lib import ccproxy as _cc
+    open_norm = set(privacy.NON_DISTINCTIVE) | {normalise(w) for w in IO_WORDS} | set(_cc.PROTOCOL_KEYS)
     for sheet, frame in real.items():
         open_norm |= {normalise(str(sheet)), normalise(ioservice.table_name(sheet))}
         for c in frame.columns:

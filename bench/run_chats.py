@@ -19,6 +19,7 @@ from common import OUT
 import tier2
 
 KINDS = ['top_sum', 'count_eq', 'distinct_hidden', 'top_hidden', None]
+FOLLOWUP = False
 
 
 def _spent_from_log():
@@ -35,7 +36,7 @@ def _spent_from_log():
 
 import threading
 _LOCAL = threading.local()
-_USERS = iter(f'bench{i}' for i in range(1, 100))
+_USERS = None
 _USERS_LOCK = threading.Lock()
 
 
@@ -43,7 +44,10 @@ def one(path, kind, seed):
     if not hasattr(_LOCAL, 'user'):  # one test person per worker thread
         with _USERS_LOCK:
             _LOCAL.user = next(_USERS)
+            tier2.creds(_LOCAL.user, budget=3.0)
     try:
+        if FOLLOWUP:
+            return tier2.run_followup(path, seed, user=_LOCAL.user)
         return tier2.run(path, kind, seed, user=_LOCAL.user)
     except Exception as e:  # noqa: BLE001
         return {'path': str(path), 'error': f'{type(e).__name__}: {str(e)[:200]}'}
@@ -57,7 +61,12 @@ def main():
     ap.add_argument('--parallel', type=int, default=3)
     ap.add_argument('--stop-usd', type=float, default=9.0)
     ap.add_argument('--seed', type=int, default=0)
+    ap.add_argument('--followup', action='store_true', help='two-turn chats (bench/tier2.run_followup)')
+    ap.add_argument('--users-from', type=int, default=1, help='test people bench<N>.. (one per worker)')
     a = ap.parse_args()
+    global FOLLOWUP, _USERS
+    FOLLOWUP = a.followup
+    _USERS = iter(f'bench{i}' for i in range(a.users_from, a.users_from + 50))
     if a.source.endswith('.jsonl'):
         paths = [json.loads(l)['path'] for l in open(a.source)]
     else:

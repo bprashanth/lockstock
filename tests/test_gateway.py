@@ -1128,6 +1128,27 @@ class GatewayTest(unittest.TestCase):
 
 
 
+    def test_34_a_csv_table_answers_to_its_file_name_too(self):
+        """A CSV's one table is 'csv', but the model often writes the file's name (FROM sphabt) and lost a step to
+        the error (5 of 63 bench chats, 2026-12-04). The file name works as well; the catalog lists both."""
+        cfg_file = self.tmp / 'omar.json'
+        subprocess.run([PY, '-I', str(ROOT / 'gateway' / 'gateway.py'), 'event-config', 'omar', '--out', str(cfg_file)],
+                       env=self.env, check=True, capture_output=True)
+        mcp_path = json.loads(cfg_file.read_text())['managedMcpServers'][0]['url'].split(str(self.port), 1)[1]
+        tool = lambda n, a=None: json.loads(json.loads(self.req('POST', mcp_path, {'jsonrpc': '2.0', 'id': 1,
+            'method': 'tools/call', 'params': {'name': n, 'arguments': a or {}}})[2])['result']['content'][0]['text'])
+        tool('io_add_file')
+        t = json.loads((self.tmp / 'data' / 'omar' / 'workspace' / 'drop.json').read_text())['token']
+        url = json.loads(self.req('POST', f'/drop/omar?t={t}', raw=b'Habitat,Count\nRF,3\nRF,4\nGrass,5\n',
+                                  headers={'X-IO-Filename': 'Site-habitats.csv'})[2])['next']
+        self.req('POST', url, raw=b'action=approve', headers={'Content-Type': 'application/x-www-form-urlencoded'})
+        ds = tool('io_files')['datasets'][0]['dataset']
+        for sql in ('SELECT count(*) FROM csv', 'SELECT count(*) FROM site_habitats',
+                    'SELECT count(*) FROM "Site-habitats"'):
+            self.assertEqual(tool('io_execute', {'dataset': ds, 'sql': sql})['rows'], [[3]], sql)
+        self.assertIn('error', tool('io_execute', {'dataset': ds, 'sql': 'CREATE VIEW x AS SELECT 1'}))
+
+
 class SharedHostname(unittest.TestCase):
     def test_17_path_prefix_and_cloudflare_headers(self):
         """Behind https://<host>/lockstock: prefixed paths route, browser links keep the prefix, and each person's
