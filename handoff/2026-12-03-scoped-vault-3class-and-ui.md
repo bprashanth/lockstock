@@ -2,8 +2,8 @@
 
 **Date:** 2026-12-03 (IST)
 **Repos touched (all local commits, NOT pushed):**
-- `lockstock` (`master`)
-- `../io` (`acumen_v0`)
+- `lockstock` (`master`, HEAD `a3e3e12` before this doc update)
+- `../io` (`acumen_v0`, HEAD `2dc0baf6`)
 
 ---
 
@@ -27,10 +27,20 @@ This handoff covers the full chain of changes since the slow-chat incident, culm
     - `Workspace._state()` tracks `active_scope.json` mtime for query/describe cache invalidation.
 
 ### B. 3-Class Column Model (NIST SP 800-188 / ISO 20889)
-- **Classification (`column_tier()` in `../io/desktop/lib/privacy.py`):**
-  1. `direct_id`: directly identifies a person (names, phones, emails, addresses, Aadhaar/PAN/account/IDs). Hidden by default with stable tokens and actively guarded.
-  2. `quasi_id`: indirect/contextual attributes (village, district, org, DOB, category, lookup sheets like `_lists`). Non-geo `quasi_id` columns stay **visible by default** in the Review UI with a slate `quasi-id: click to hide` indicator so users do not over-redact, while one click hides them. Lat/long columns default to **Donut geomasking (0.5-2 km)** with a click popover offering **Donut vs Synthetic vs Show**. Free-text note columns (e.g. `Field notes`) remain hidden by default because they can embed names/phones.
-  3. `sensitive_measure`: numeric or currency measures (income, salary, payout, balance, amount, etc.). When hidden, SQL sees synthetic numbers of matching shape (`model_frames`), exports/dashboards run on real numbers, and in scoped Lockstock mode `sensitive_measure` values stay out of global free-text hunting (`active_vault` and `proxy_vault`).
+- **How columns are classified today (2 stages):**
+  - **Stage 1 - Is this column PII at all? (`privacy.suggest()` -> `classify_columns()`):** Uses **both** regex/validators (`regex_engine` for phone, email, Aadhaar, PAN, IFSC, UPI, GPS, DOB), heading/shape heuristics (`_class`, `ID_HEADING`, `_looks_like_names`, free-text detector), **and the local GLiNER NER model (`Scanner`)** sampled on column cells (`person_name`, `org`, `place`, etc.).
+  - **Stage 2 - Which of the 3 tiers is it? (`column_tier()` in `../io/desktop/lib/privacy.py`):** Currently **rules + regex + cell-shape heuristics only** (does not yet consume GLiNER's detected entity class):
+    1. Meta sheets (`_lists`, `_about`) -> `quasi_id`.
+    2. Heading match (`_class(col)` in `person_name`/`phone`/`email`/`address`, or `_DIRECT_ID_HEADING` regex) -> `direct_id`.
+    3. Geo heading (`_GEO_HEADING`: lat/long/gps/coord) -> `quasi_id` (handled as Donut 0.5-2 km by default).
+    4. Cell-content checks (first 200 values): `_looks_like_names()` -> `direct_id`; `regex_engine` hits on >=50% of sampled cells (excluding `dob`/`gps`) -> `direct_id`; >=90% numeric/currency (`_NUM_TEXT_RE`) -> `quasi_id` if >=80% have 4+ decimal places (GPS), else `sensitive_measure`.
+    5. Measure heading (`_MEASURE_HEADING`: income, salary, amount, balance, payout, loan, etc.) -> `sensitive_measure`.
+    6. Fallback -> `quasi_id`.
+  - **Known follow-up for next agent:** Pass GLiNER's detected column class from `privacy.suggest()` into `column_tier()` so an oddly-named column (e.g. `"Beneficiary"` or `"C1"`) holding single-word or ALL-CAPS person names caught by GLiNER (`class == 'person_name'`) upgrades to `direct_id` instead of falling through to `quasi_id`.
+- **Default UI behavior per class:**
+  1. `direct_id`: hidden by default with stable tokens and actively guarded.
+  2. `quasi_id`: non-geo `quasi_id` columns stay **visible by default** in the Review UI with a slate `quasi-id: click to hide` indicator so users do not over-redact, while one click hides them. Lat/long columns default to **Donut geomasking (0.5-2 km)** with a click popover offering **Donut vs Synthetic vs Show**. Free-text note columns (e.g. `Field notes`) remain hidden by default because they can embed names/phones.
+  3. `sensitive_measure`: numeric or currency measures. When hidden, SQL sees synthetic numbers of matching shape (`model_frames`), exports/dashboards run on real numbers, and in scoped Lockstock mode `sensitive_measure` values stay out of global free-text hunting (`active_vault` and `proxy_vault`).
 - **Surfaced everywhere:**
   - Review UI (`gateway/ioservice.py`): crisp one-line labels and copy (no walls of text on drop/loading/review/done screens; plain `<-` links instead of Unicode arrows).
   - `meta.json`: records `consent.tiers` on approval.
@@ -45,7 +55,7 @@ This handoff covers the full chain of changes since the slow-chat incident, culm
 - **Editing saved decisions (`/consent/<user>/<ds>?t=...&edit=1`):**
   - `handle_public()` permits `GET` with `edit=1` on already-approved datasets.
   - `consent_page(..., editing=True, drop_url=...)` pre-loads saved `hidden` columns and `geo_modes`, shows `<- Files` back link and **Update choices** button.
-  - Submitting saves updated choices, refreshes `active_scope.json` / caches, and shows `Choices updated. Go back to Claude.` with a `<- Back to files` link.
+  - Submitting saves updated choices, refreshes `active_scope.json` / caches, and shows `Choices updated.` with a `<- Back to files` link.
 
 ### D. Earlier Commits Included in This Branch
 - **Catalog / Code / Data separation + Performance (`cc95edc`, `dc3d36a4`):**
@@ -74,12 +84,9 @@ This handoff covers the full chain of changes since the slow-chat incident, culm
 
 ### Live Gateway + Real Browser Visual Verification (Playwright Chromium)
 - Restarted live gateway (`127.0.0.1:8871`, `/health` returns `{"ok": true}`).
-- Verified end-to-end against synthetic test account `e2e` and visually inspected every screenshot (archived outside Git at `~/lockstock-data/shots/2026-12-03-scoped-vault/`):
-  - `01-drop-collections.png`: drop zone + **Already tokenized** grid showing single cards, 2-file stacked card (1 border behind), and 3-file stacked card (2 borders behind).
-  - `02-drop-multi-drawer.png`: clicking the 3-file stacked card highlights card + behind borders in warm orange and opens the collection drawer above the grid with individual file links and **Review all 3**.
-  - `03-edit-decision-3class.png`: clicking a card opens `?edit=1` showing `<- Files`, 3-class labels (`direct id`, `quasi-id`, `quasi-id: donut (0.5-2 km)`, `sensitive measure: synthetic`), saved selections, and **Update choices**.
-  - `04-edit-toggled-village.png`: unhiding `Village` updates column styling and hidden count cleanly.
-  - `05-edit-updated-done.png`: submitting displays `Choices updated. Go back to Claude.` and `<- Back to files`.
+- Verified end-to-end against synthetic test account `e2e` and visually inspected every screenshot (archived outside Git):
+  - `~/lockstock-data/shots/2026-12-03-scoped-vault/` (`01..05*.png`): drop page single + 2-file + 3-file stacked cards, expanded multi-file drawer with **Review all 3**, edit screen, toggle, and save flow.
+  - `~/lockstock-data/shots/2026-12-03-ui-polish/` (`01..06*.png`): simplified one-line copy across drop/review/done screens, non-geo quasi-IDs (`Village`, `District`, `Category`) visible by default with slate `quasi-id: click to hide` indicator, click-to-hide toggling, and plain ASCII `<- Files` / `<- Back to files` links.
 
 ### What Was NOT Checked Yet (for the next agent)
 1. **Live idli-remote chat run on the newest scoped-vault build:** Unit tests exercise `/v1/messages` with the fake upstream and verified scope isolation + old-code restore, and Playwright verified the live gateway's browser UI. A full interactive Claude Desktop (`DISPLAY=:50`, synthetic account `e2e`) multi-collection chat run against live `idli-remote` has not yet been re-run after this final commit.
