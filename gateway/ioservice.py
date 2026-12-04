@@ -418,6 +418,13 @@ class Workspace:
             return masked
         return v
 
+    def spelled_columns(self, ds):
+        """Hidden columns whose codes stand for words (names, places, addresses). Each spelling has its own code, so
+        a count or match on them is best effort. Numbers (phones, Aadhaar...) are coded by their digits: exact."""
+        frames, _, _ = self._cached('frames', ds, lambda: self.model_frames(ds))
+        return {str(c) for frame in frames.values() for c in frame.columns
+                if frame[c].astype(str).str.fullmatch(r'(NAME|PLACE|ADDRESS)_\d{3,}').any()}
+
     def model_frames(self, ds, preview=None):
         """What the model works on: hidden text columns as codes; hidden lat/long columns as donut-shifted (0.5-2 km,
         default) or synthetic numbers; hidden numeric measures as synthetic numbers (same shape, made up, never equal

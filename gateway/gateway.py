@@ -443,6 +443,118 @@ PRICES = {'anthropic/claude-sonnet-5.5': (2.0, 10.0), 'anthropic/claude-haiku-5.
           'deepseek/deepseek-v4.1-flash': (0.05, 0.57)}  # USD per million tokens, OpenRouter list prices 2026-11-30
 
 
+# Added to the answer when it rests on a query over hidden names or places (owner, 2026-12-04).
+SPELLING_NOTE = ('\n\n_IO note: this answer uses hidden {cols}. The model sees only codes for these, so different '
+                 'spellings of one name count separately and the same name always counts once. Treat counts '
+                 'and matches on them as best effort._')
+
+
+def spelled_columns_used(messages, ws):
+    """Hidden name or place columns that the model's queries in this turn (io_execute, io_export) named."""
+    start = 0
+    for i, m in enumerate(messages):
+        if m.get('role') == 'user' and not any(b.get('type') == 'tool_result' for b in _blocks(m)):
+            start = i
+    used = []
+    for m in messages[start:]:
+        if m.get('role') != 'assistant':
+            continue
+        for b in _blocks(m):
+            if b.get('type') != 'tool_use' or not str(b.get('name', '')).endswith(('io_execute', 'io_export')):
+                continue
+            inp = b.get('input') or {}
+            sql = str(inp.get('sql', ''))
+            try:
+                cols = ws.spelled_columns(str(inp.get('dataset', '')))
+            except Exception:  # noqa: BLE001: an unknown dataset or unreadable file just means no note
+                continue
+            for c in sorted(cols):
+                bare = re.fullmatch(r'\w+', c) and re.search(r'(?<![\w"])' + re.escape(c) + r'(?![\w"])', sql, re.I)
+                if c not in used and (re.search('"' + re.escape(c) + '"', sql, re.I) or bare):
+                    used.append(c)
+    return used
+
+
+class NoteTap:
+    """Wraps the handler's output stream and adds a text block at the end of a reply that ends the turn: as the
+    last content block of a streamed reply, or appended to the last text of a JSON one."""
+
+    def __init__(self, raw, text):
+        self.raw, self.text = raw, text
+        self.head, self.buf, self.kind, self.last_index, self.done = b'', b'', None, -1, False
+
+    def write(self, data):
+        if self.kind is None:
+            self.head += data
+            if b'\r\n\r\n' not in self.head:
+                return len(data)
+            head, rest = self.head.split(b'\r\n\r\n', 1)
+            self.raw.write(head + b'\r\n\r\n')
+            self.kind = 'sse' if b'text/event-stream' in head.lower() else (
+                'json' if b'application/json' in head.lower() else 'other')
+            data = rest
+        if self.kind == 'other':
+            self.raw.write(data)
+            return len(data)
+        self.buf += data
+        if self.kind == 'sse':
+            out = b''
+            while b'\n\n' in self.buf:
+                event, self.buf = self.buf.split(b'\n\n', 1)
+                out += self._event(event) + b'\n\n'
+            if out:
+                self.raw.write(out)
+        return len(data)
+
+    def _event(self, event):
+        for line in event.decode('utf-8', 'replace').splitlines():
+            if not line.startswith('data:'):
+                continue
+            try:
+                obj = json.loads(line[5:])
+            except ValueError:
+                return event
+            if obj.get('type') == 'content_block_start':
+                self.last_index = max(self.last_index, obj.get('index', 0))
+            elif (obj.get('type') == 'message_delta' and (obj.get('delta') or {}).get('stop_reason') == 'end_turn'
+                  and not self.done):
+                self.done = True
+                i = self.last_index + 1
+                note = [{'type': 'content_block_start', 'index': i, 'content_block': {'type': 'text', 'text': ''}},
+                        {'type': 'content_block_delta', 'index': i, 'delta': {'type': 'text_delta', 'text': self.text}},
+                        {'type': 'content_block_stop', 'index': i}]
+                return b''.join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n".encode() for e in note) + event
+        return event
+
+    def finish(self):
+        if self.kind == 'sse' and self.buf:
+            self.raw.write(self.buf)
+        elif self.kind == 'json' and self.buf:
+            body = self.buf
+            try:
+                obj = json.loads(body)
+                texts = [b for b in obj.get('content', []) if isinstance(b, dict) and b.get('type') == 'text']
+                if obj.get('stop_reason') == 'end_turn' and texts:
+                    texts[-1]['text'] += self.text
+                    body = json.dumps(obj, ensure_ascii=False).encode()
+            except (ValueError, AttributeError):
+                pass
+            self.raw.write(body)
+        elif self.kind is None and self.head:
+            self.raw.write(self.head)
+        self.buf = self.head = b''
+
+    def flush(self):
+        return self.raw.flush()
+
+    def close(self):
+        return self.raw.close()
+
+    @property
+    def closed(self):
+        return getattr(self.raw, 'closed', False)
+
+
 class UsageTap:
     """Wraps the handler's output stream and picks usage numbers out of JSON or SSE replies as they pass."""
 
@@ -628,10 +740,24 @@ class Gateway:
         h.path = path
         tap = UsageTap(h.wfile)
         h.wfile = tap
+        used = []
+        if path == '/v1/messages':
+            try:
+                used = spelled_columns_used(obj.get('messages', []), self.workspace(user))
+            except KeyError:
+                pass
+        if used:
+            entry['spelling_note'] = len(used)
+            cols = ', '.join(f'"{c}"' for c in used[:4])
+            h.wfile = NoteTap(tap, SPELLING_NOTE.format(cols=('column ' if len(used) == 1 else 'columns ') + cols))
         proxy = self.proxy(user) if who.get('mode', 'protect') == 'protect' else None
         if proxy is None:
             raise NotImplementedError('pass-through mode')
-        proxy.handle(h)
+        try:
+            proxy.handle(h)
+        finally:
+            if used:
+                h.wfile.finish()
         usage = tap.harvest()
         if usage and path == '/v1/messages':
             self.usage.add(user, obj['model'], usage)

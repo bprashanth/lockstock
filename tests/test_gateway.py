@@ -66,7 +66,8 @@ class Fake(BaseHTTPRequestHandler):
             data = ''.join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events).encode()
             return self.reply(200, 'text/event-stream', data)
         out = {'id': 'm', 'type': 'message', 'role': 'assistant', 'model': obj['model'],
-               'content': [{'type': 'text', 'text': echo}], 'usage': {'input_tokens': 10, 'output_tokens': 5}}
+               'content': [{'type': 'text', 'text': echo}], 'stop_reason': 'end_turn',
+               'usage': {'input_tokens': 10, 'output_tokens': 5}}
         return self.reply(200, 'application/json', json.dumps(out).encode())
 
     def reply(self, status, ctype, data):
@@ -1147,6 +1148,27 @@ class GatewayTest(unittest.TestCase):
                     'SELECT count(*) FROM "Site-habitats"'):
             self.assertEqual(tool('io_execute', {'dataset': ds, 'sql': sql})['rows'], [[3]], sql)
         self.assertIn('error', tool('io_execute', {'dataset': ds, 'sql': 'CREATE VIEW x AS SELECT 1'}))
+
+    def test_35_answer_from_hidden_names_says_it_is_best_effort(self):
+        """Each spelling of a hidden name has its own code, so an answer that counts or matches on one gets a note
+        (owner, 2026-12-04). Phones are coded by their digits, so they need none; a new question starts over."""
+        ds = self.upload_and_approve()
+        def turn(sql, question='Who visited most?'):
+            return [{'role': 'user', 'content': question},
+                    {'role': 'assistant', 'content': [{'type': 'tool_use', 'id': 't1', 'name': 'io_execute',
+                                                       'input': {'dataset': ds, 'sql': sql}}]},
+                    {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 't1', 'content': '[]'}]}]
+        by_name = turn('SELECT "Head of household", count(*) FROM households GROUP BY 1')
+        for stream in (True, False):
+            s, text, _ = self.ask(by_name, stream=stream)
+            self.assertEqual(s, 200)
+            self.assertIn('IO note', text, stream)
+            self.assertIn('"Head of household"', text)
+        s, text, _ = self.ask(turn('SELECT "Phone", count(*) FROM households GROUP BY 1'))
+        self.assertNotIn('IO note', text)
+        s, text, _ = self.ask(by_name + [{'role': 'assistant', 'content': 'Done.'},
+                                         {'role': 'user', 'content': 'Thanks, and the average score?'}])
+        self.assertNotIn('IO note', text)
 
 
 class SharedHostname(unittest.TestCase):
