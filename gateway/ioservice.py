@@ -20,8 +20,9 @@ from lib import privacy  # io/desktop/lib, put on sys.path by gateway.py
 from lib.privacy_engine.pseudonymize import PseudonymMap, TOKEN_RE, normalise
 
 POLICY_VERSION = 1
-ID_HEADING = re.compile(r'\b(id|phone|mobile|aadha?r|account|ration card)\b', re.I)
-STRONG_ID_HEADING = re.compile(r'\b(phone|mobile|contact|e-?mail|aadha?r|pan|account|acct|ifsc|upi|ration|voter|passport|'
+# ACCOUNT_WORD: a bank account, not an accounting line ('Account head', 'Head of account').
+ID_HEADING = re.compile(r'\b(id|phone|mobile|aadha?r|' + privacy.ACCOUNT_WORD + r'|ration card)\b', re.I)
+STRONG_ID_HEADING = re.compile(r'\b(phone|mobile|contact|e-?mail|aadha?r|pan|' + privacy.ACCOUNT_WORD + r'|acct|ifsc|upi|ration|voter|passport|'
                                r'vehicle|udid)\b', re.I)
 GEO_LAT_RE = re.compile(r'(^|[_\s\-])(lat|latitude)($|[_\s\-])', re.I)
 GEO_LON_RE = re.compile(r'(^|[_\s\-])(lon|lng|long|longitude)($|[_\s\-])', re.I)

@@ -174,7 +174,7 @@ def chat(question, max_steps=30, timeout_s=900, user=USER, history=None):
         if time.time() - t0 > timeout_s:
             stats['stopped'] = 'timeout'
             break
-        st, resp = post(f'{GW}/v1/messages', {'model': MODEL, 'max_tokens': 4000, 'system': SYSTEM,
+        st, resp = post(f'{GW}/v1/messages', {'model': MODEL, 'max_tokens': 16000, 'system': SYSTEM,
                                                'tools': tools, 'messages': messages}, hdr)
         stats['model_calls'] += 1
         if st != 200:
@@ -184,6 +184,7 @@ def chat(question, max_steps=30, timeout_s=900, user=USER, history=None):
         stats['in_tokens'] += u.get('input_tokens', 0) + u.get('cache_read_input_tokens', 0)
         stats['out_tokens'] += u.get('output_tokens', 0)
         content = resp.get('content', [])
+        stats['stop_reason'] = resp.get('stop_reason')
         messages.append({'role': 'assistant', 'content': content})
         uses = [b for b in content if b.get('type') == 'tool_use']
         final = '\n'.join(b.get('text', '') for b in content if b.get('type') == 'text')
