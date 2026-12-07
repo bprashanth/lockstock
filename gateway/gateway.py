@@ -29,6 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lib import ccproxy, privacy  # noqa: E402
 import ioservice  # noqa: E402
 import hosted_mcp  # noqa: E402
+import webapp  # noqa: E402
 
 CONFIG = Path(os.environ.get('LOCKSTOCK_CONFIG', Path.home() / '.config' / 'lockstock'))
 DATA = Path(os.environ.get('LOCKSTOCK_DATA', Path.home() / 'lockstock-data'))
@@ -599,6 +600,8 @@ class Gateway:
         self.usage = Usage(DATA)
         self.raw_log = raw_log
         self.public_url, self.base_path = PUBLIC_URL, BASE_PATH
+        self.data_dir = DATA
+        self.models = MODELS
         self.proxies = {}
         self.workspaces = {}
         self.lock = threading.Lock()
@@ -655,6 +658,11 @@ class Gateway:
             (DATA / who['user'] / 'workspace').mkdir(parents=True, exist_ok=True, mode=0o700)
             mcp_meta = hosted_mcp.handle(self, h, who['user'], PUBLIC_URL) or {}
             return self.log(who['user'], {**entry, 'path': '/mcp', 'status': 'mcp', 'duration_ms': ms(), **mcp_meta})
+        if path == '/app' or path.startswith('/app/'):
+            handled, app_user, app_status = webapp.handle(self, h, path)
+            if handled:
+                return self.log(app_user, {**entry, 'path': path if path.count('/') <= 2 else '/app',
+                                           'status': app_status, 'duration_ms': ms()})
         if path.split('/')[1:2] and path.split('/')[1] in ('consent', 'm', 'x', 'drop'):
             if ioservice.handle_public(self, h, path):
                 return self.log(None, {**entry, 'path': '/' + path.split('/')[1], 'status': 'public', 'duration_ms': ms()})
@@ -774,6 +782,7 @@ class Gateway:
                 pass
 
             def go(self):
+                self._raw_path = self.path
                 if BASE_PATH and (self.path == BASE_PATH or self.path.startswith((BASE_PATH + '/', BASE_PATH + '?'))):
                     self.path = self.path[len(BASE_PATH):] or '/'
                 try:

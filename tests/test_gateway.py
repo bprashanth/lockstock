@@ -49,6 +49,31 @@ class Fake(BaseHTTPRequestHandler):
             return self.reply(200, 'application/json', json.dumps({'spans': spans}).encode())
         obj = json.loads(body)
         SENT.append({'auth': self.headers.get('Authorization'), 'body': obj})
+        first_txt = ''
+        for m in obj.get('messages', []):
+            if m.get('role') == 'user' and isinstance(m.get('content'), str):
+                first_txt = m['content']
+        if '__WEB_TOOL_TEST__' in first_txt and not obj.get('stream'):
+            tool_turns = sum(1 for m in obj.get('messages', [])
+                             if m.get('role') == 'user' and isinstance(m.get('content'), list)
+                             and any(b.get('type') == 'tool_result' for b in m['content'] if isinstance(b, dict)))
+            if tool_turns == 0:
+                out = {'id': 'm1', 'type': 'message', 'role': 'assistant', 'model': obj['model'],
+                       'content': [{'type': 'tool_use', 'id': 'toolu_web_1', 'name': 'io_files', 'input': {}}],
+                       'stop_reason': 'tool_use', 'usage': {'input_tokens': 10, 'output_tokens': 5}}
+                return self.reply(200, 'application/json', json.dumps(out).encode())
+            if tool_turns == 1:
+                out = {'id': 'm2', 'type': 'message', 'role': 'assistant', 'model': obj['model'],
+                       'content': [{'type': 'tool_use', 'id': 'toolu_web_2', 'name': 'io_publish',
+                                    'input': {'title': 'Village Pulse',
+                                              'html': '<!doctype html><html><body><h1>NAME_001</h1></body></html>',
+                                              'datasets': []}}],
+                       'stop_reason': 'tool_use', 'usage': {'input_tokens': 10, 'output_tokens': 5}}
+                return self.reply(200, 'application/json', json.dumps(out).encode())
+            out = {'id': 'm3', 'type': 'message', 'role': 'assistant', 'model': obj['model'],
+                   'content': [{'type': 'text', 'text': 'Built Village Pulse for NAME_001.'}],
+                   'stop_reason': 'end_turn', 'usage': {'input_tokens': 10, 'output_tokens': 5}}
+            return self.reply(200, 'application/json', json.dumps(out).encode())
         last = obj['messages'][-1]['content']
         last = last if isinstance(last, str) else ' '.join(b.get('text', '') for b in last if isinstance(b, dict))
         echo = 'You said: ' + last
@@ -1260,6 +1285,142 @@ class GatewayTest(unittest.TestCase):
         self.assertNotIn('other_blocks', tables['survey'])
         self.assertNotIn('totals_rows', tables['survey'])
 
+    def test_38_web_app_auth_chat_tools_doubt_and_minis(self):
+        """Browser-only Web UI (/app): cookie auth + rate limit + CSRF, upload + embed consent, inline doubt check,
+        masked loopback chat with server-side MCP tool loop, live dashboard artifact with frame-ancestors 'self'."""
+        def parse_sse(raw):
+            events = []
+            for block in raw.decode('utf-8').split('\n\n'):
+                if not block.strip():
+                    continue
+                ev, data = 'message', ''
+                for line in block.split('\n'):
+                    if line.startswith('event:'):
+                        ev = line[6:].strip()
+                    elif line.startswith('data:'):
+                        data += line[5:].strip()
+                if data:
+                    events.append((ev, json.loads(data)))
+            return events
+
+        # 1. Public login page serves shell with zero user data; API routes reject unauthenticated calls.
+        st, hdrs, raw = self.req('GET', '/app')
+        self.assertEqual(st, 200)
+        self.assertIn(b'Drop your IO config file to start', raw)
+        self.assertNotIn(b'alice', raw)
+        st, _, _ = self.req('GET', '/app/state')
+        self.assertEqual(st, 401)
+
+        # 2. Bad auth fails with 401 and rate-limits after 10 failures from the same IP.
+        for _ in range(10):
+            st, _, _ = self.req('POST', '/app/auth', {'key': 'bad-key'},
+                                headers={'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.7'})
+            self.assertEqual(st, 401)
+        st, _, _ = self.req('POST', '/app/auth', {'key': 'bad-key'},
+                            headers={'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.7'})
+        self.assertEqual(st, 429)
+
+        # 3. Valid auth sets HttpOnly + SameSite=Strict cookie scoped to /app.
+        st, hdrs, raw = self.req('POST', '/app/auth', {'inferenceGatewayApiKey': self.key},
+                                 headers={'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.8'})
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(raw)['user'], 'alice')
+        sc = hdrs.get('Set-Cookie', '')
+        self.assertIn('io_app=', sc)
+        self.assertIn('HttpOnly', sc)
+        self.assertIn('SameSite=Strict', sc)
+        self.assertIn('Path=/app', sc)
+        cookie = sc.split(';', 1)[0]
+
+        # 4. CSRF defense: mutating POST without X-IO-App header is rejected with 403.
+        st, _, _ = self.req('POST', '/app/chats', {}, headers={'Cookie': cookie, 'Content-Type': 'application/json'})
+        self.assertEqual(st, 403)
+
+        # 5. Authenticated /app/state returns workspace info and drop_url.
+        app_hdrs = {'Cookie': cookie, 'X-IO-App': '1', 'Content-Type': 'application/json'}
+        st, _, raw = self.req('GET', '/app/state', headers=app_hdrs)
+        self.assertEqual(st, 200)
+        state = json.loads(raw)
+        self.assertEqual(state['user'], 'alice')
+        self.assertTrue(state['drop_url'].startswith('/drop/alice?t='))
+
+        # 6. Upload a spreadsheet via drop_url and approve with embed=1 (verify postMessage script).
+        csv_data = b'Name,Village,Amount\nAsha Kulkarni,Khed,4200\nMeera Kulkarni,Baramati,3800\n'
+        st, _, raw = self.req('POST', state['drop_url'], raw=csv_data,
+                              headers={'X-IO-Filename': 'web_test.csv'})
+        self.assertEqual(st, 200)
+        consent_url = json.loads(raw)['next'] + '&embed=1'
+        st, _, raw = self.req('GET', consent_url)
+        self.assertEqual(st, 200)
+        self.assertIn(b'Back to chat', raw)
+        st, _, raw = self.req('POST', consent_url, raw=b'action=approve&hide=Name',
+                              headers={'Content-Type': 'application/x-www-form-urlencoded'})
+        self.assertEqual(st, 200)
+        self.assertIn(b'io-review-done', raw)
+
+        # 7. Doubtful surname in /app/chat pauses with event: doubt (upstream NOT called) and offers candidates.
+        sent_before = len(SENT)
+        st, _, raw = self.req('POST', '/app/chat', {'message': 'Show records for Kulkarni'}, headers=app_hdrs)
+        self.assertEqual(st, 200)
+        evs = dict(parse_sse(raw))
+        self.assertIn('doubt', evs)
+        self.assertEqual(len(SENT), sent_before)
+        hit = evs['doubt']['hits'][0]
+        self.assertEqual(hit['text'], 'Kulkarni')
+        self.assertGreaterEqual(len(hit.get('candidates') or []), 2)
+        chosen = hit['candidates'][0]
+
+        # 8. One-click /app/pii-choice saves alias; resending reaches upstream masked and restores real name.
+        st, _, _ = self.req('POST', '/app/pii-choice',
+                            {'choices': [{'text': 'Kulkarni', 'action': 'alias', 'code': chosen['code']}]},
+                            headers=app_hdrs)
+        self.assertEqual(st, 200)
+        st, _, raw = self.req('POST', '/app/chat', {'message': 'Show records for Kulkarni', 'skip_doubt': True},
+                              headers=app_hdrs)
+        self.assertEqual(st, 200)
+        evs = dict(parse_sse(raw))
+        self.assertIn('answer', evs)
+        self.assertNotIn('Kulkarni', json.dumps(SENT[-1]['body']))
+        self.assertIn(chosen['code'], json.dumps(SENT[-1]['body']))
+        self.assertIn(chosen['value'], evs['answer']['text'])
+        cid = evs['answer']['chat_id']
+
+        # 9. Server-side tool loop (io_files -> io_publish -> answer) emits step + mini artifact and persists chat.
+        st, _, raw = self.req('POST', '/app/chat',
+                              {'chat_id': cid, 'message': '__WEB_TOOL_TEST__ build dashboard', 'skip_doubt': True},
+                              headers=app_hdrs)
+        self.assertEqual(st, 200)
+        ev_list = parse_sse(raw)
+        ev_names = [n for n, _ in ev_list]
+        self.assertIn('step', ev_names)
+        self.assertIn('artifact', ev_names)
+        self.assertIn('answer', ev_names)
+        ans = dict(ev_list)['answer']
+        self.assertEqual(len(ans['artifacts']), 1)
+        mini = ans['artifacts'][0]
+        self.assertEqual(mini['kind'], 'mini')
+        self.assertEqual(mini['title'], 'Village Pulse')
+
+        # 10. Mini page loads with restored values and frame-ancestors 'self' (so split pane can embed it).
+        st, hdrs, raw = self.req('GET', mini['url'])
+        self.assertEqual(st, 200)
+        self.assertIn("frame-ancestors 'self'", hdrs.get('Content-Security-Policy', ''))
+        self.assertNotIn(b'NAME_001', raw)
+
+        # 11. /app/state reflects saved chat and saved mini; DELETE chat and POST logout clean up cleanly.
+        st, _, raw = self.req('GET', f'/app/state?chat={cid}', headers=app_hdrs)
+        self.assertEqual(st, 200)
+        st_obj = json.loads(raw)
+        self.assertTrue(any(c['id'] == cid for c in st_obj['chats']))
+        self.assertTrue(any(m['title'] == 'Village Pulse' for m in st_obj['minis']))
+        self.assertEqual(len(st_obj['chat']['messages']), 4)
+
+        st, _, _ = self.req('DELETE', f'/app/chats/{cid}', headers=app_hdrs)
+        self.assertEqual(st, 200)
+        st, hdrs, _ = self.req('POST', '/app/logout', {}, headers=app_hdrs)
+        self.assertEqual(st, 200)
+        self.assertIn('Max-Age=0', hdrs.get('Set-Cookie', ''))
+
 
 class RepeatedHeadings(unittest.TestCase):
     def test_a_row_that_repeats_the_heading_is_dropped(self):
@@ -1322,6 +1483,14 @@ class SharedHostname(unittest.TestCase):
             t = json.loads((tmp / 'data' / 'cara' / 'workspace' / 'drop.json').read_text())['token']
             st, _, out = req('POST', f'/lockstock/drop/cara?t={t}', b'Name,Score\nAsha Rao,3\n', {'X-IO-Filename': 's.csv'})
             self.assertTrue(json.loads(out)['next'].startswith('/lockstock/consent/cara/'))
+            # Prefixed /lockstock/app serves public shell and scopes cookie to /lockstock/app
+            st, _, out = req('GET', '/lockstock/app')
+            self.assertEqual(st, 200)
+            self.assertIn(b'Idli IO', out)
+            st, hdrs, _ = req('POST', '/lockstock/app/auth', json.dumps({'key': cfg['inferenceGatewayApiKey']}).encode(),
+                              {'Content-Type': 'application/json'})
+            self.assertEqual(st, 200)
+            self.assertIn('Path=/lockstock/app', hdrs.get('Set-Cookie', ''))
         finally:
             proc.terminate()
             proc.wait(5)

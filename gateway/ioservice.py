@@ -1124,7 +1124,7 @@ def review_defaults(ws, ds, sugg):
             'geo_modes': {c: 'donut' for c in sorted(geo_cols)}, 'tiers': tiers, 'why': why}
 
 
-def consent_page(ws, ds, token, sugg, n=PREVIEW_ROWS, editing=False, drop_url=None):
+def consent_page(ws, ds, token, sugg, n=PREVIEW_ROWS, editing=False, drop_url=None, embed=False):
     """The file as a grid. Direct IDs, free-text notes, and lat/long (donut 0.5-2 km) start hidden;
     non-geo quasi-IDs stay visible by default with a clickable indicator so we do not over-redact."""
     meta = ws.meta(ds)
@@ -1174,7 +1174,12 @@ def consent_page(ws, ds, token, sugg, n=PREVIEW_ROWS, editing=False, drop_url=No
                        'quasi': sorted(quasi_cols),
                        'geoModes': geo_modes, 'tiers': tiers},
                       ensure_ascii=False).replace('<', '\\u003c')
-    back_link = f'<a href="{html.escape(drop_url)}" class=dim style="font-size:13px;text-decoration:none">&lt;- Files</a>' if drop_url else ''
+    if embed:
+        back_link = ('<button type=button class=dim style="border:none;padding:4px 8px;font-size:13px" '
+                     'onclick="try{window.parent.postMessage({type:\'io-review-done\',action:\'close\'},location.origin)}catch(e){}">'
+                     '&lt;- Back to chat</button>')
+    else:
+        back_link = f'<a href="{html.escape(drop_url)}" class=dim style="font-size:13px;text-decoration:none">&lt;- Files</a>' if drop_url else ''
     go_label = 'Update choices' if editing else 'Share with codes'
     body = f"""<div id=top>{back_link}<span class=file>{html.escape(meta['file'])}</span><div id=tabs></div><span id=mode></span></div>
 <div id=blockbar></div><div id=grid></div><div id=geo-pop></div>
@@ -1371,7 +1376,12 @@ else if(sessionStorage.getItem('ioPos')){sessionStorage.removeItem('ioPos');
 document.querySelector('p.dim').textContent='All done. Return to Claude.'}}catch(e){}</script>"""
 
 
-def done_page(text, sub='Return to Claude.', queue=False, back_url=None):
+def done_page(text, sub='Return to Claude.', queue=False, back_url=None, embed=False):
+    if embed:
+        embed_js = ("<script>try{if(window.parent!==window){"
+                    "window.parent.postMessage({type:'io-review-done'},location.origin);}}catch(e){}</script>")
+        return PAGE.format(title='IO', body=f"<div class='card ok'><h1>{html.escape(text)}</h1>"
+                                             f"<p class=dim>Returning to chat...</p></div>" + embed_js)
     back = f'<p style="margin-top:20px"><a class="btn go" href="{html.escape(back_url)}">&lt;- Back to files</a></p>' if back_url else ''
     return PAGE.format(title='IO', body=f"<div class='card ok'><h1>{html.escape(text)}</h1>"
                                          f"<p class=dim>{html.escape(sub)}</p>"
@@ -1391,6 +1401,7 @@ def handle_public(gw, h, path):
             if not secrets.compare_digest(t, meta['token']):
                 return send_html(h, 403, done_page('This link is not valid.'))
             editing = (qs.get('edit') or [''])[0] == '1'
+            embed = (qs.get('embed') or [''])[0] == '1'
             drop_url = f"{gw.base_path}/drop/{parts[1]}?t={ws.drop_token()}"
             if h.command == 'POST':
                 n = int(h.headers.get('Content-Length', '0') or 0)
@@ -1407,7 +1418,7 @@ def handle_public(gw, h, path):
                 form = parse_qs(raw)
                 if (form.get('action') or [''])[0] != 'approve':
                     return send_html(h, 200, done_page('Nothing changed.' if editing else 'Nothing shared.',
-                                                       queue=True, back_url=drop_url))
+                                                       queue=True, back_url=drop_url, embed=embed))
                 hide = set(form.get('hide', []))
                 cols = {r['column']: (r['column'] in hide) for rows in ws.suggestions(parts[2]).values() for r in rows}
                 gmodes = {}
@@ -1419,13 +1430,13 @@ def handle_public(gw, h, path):
                 ws.approve(parts[2], cols, geo_modes=gmodes, split=form.get('split', []))
                 if editing:
                     return send_html(h, 200, done_page('Choices updated.', sub='Return to Claude.',
-                                                       queue=True, back_url=drop_url))
+                                                       queue=True, back_url=drop_url, embed=embed))
                 return send_html(h, 200, done_page('Shared with codes.', sub='Return to Claude and say "done".',
-                                                   queue=True, back_url=drop_url))
+                                                   queue=True, back_url=drop_url, embed=embed))
             if ws.approved(parts[2]) and not editing:
-                return send_html(h, 200, done_page('Already approved.', queue=True, back_url=drop_url))
+                return send_html(h, 200, done_page('Already approved.', queue=True, back_url=drop_url, embed=embed))
             return send_html(h, 200, consent_page(ws, parts[2], t, ws.suggestions(parts[2]),
-                                                  editing=editing, drop_url=drop_url))
+                                                  editing=editing, drop_url=drop_url, embed=embed))
         if parts[0] == 'drop' and len(parts) == 2:  # /drop/<user>?t=...: the person adds a file in their browser
             ws = gw.workspace(parts[1])
             if not secrets.compare_digest(t, ws.drop_token()):
@@ -1511,7 +1522,7 @@ def handle_public(gw, h, path):
 # A published mini may talk only to IO itself: no outside scripts, images, fonts or requests, so restored values
 # can't be sent anywhere else from the page.
 CSP = ("default-src 'none'; script-src 'unsafe-inline' 'self'; style-src 'unsafe-inline' 'self'; img-src 'self' data:; "
-       "connect-src 'self'; font-src 'self' data:; manifest-src 'self'; worker-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'")
+       "connect-src 'self'; font-src 'self' data:; manifest-src 'self'; worker-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'")
 
 
 def send_html(h, status, page, csp=False, cookie=None):
