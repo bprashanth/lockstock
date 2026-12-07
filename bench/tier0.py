@@ -27,6 +27,7 @@ from pathlib import Path
 
 import common  # noqa: F401
 import ioservice
+import layout
 from lib import ccproxy, privacy
 from lib.privacy_engine.detect import HARD_REGEXES
 from lib.privacy_engine.pseudonymize import TOKEN_RE, normalise
@@ -204,11 +205,12 @@ def run_case(path, truth=None, chat=True, keep=None):
             for j, c in enumerate(res['columns']):
                 if c == '_row' or choice.get(c) or c not in frame.columns:
                     continue
+                labels = set(layout.stray_text(frame[c]) or ())  # labels in a number column are NULL in SQL
                 for i, got in enumerate(r[j] for r in res['rows']):
                     want = frame[c].iloc[i]
                     gs = '' if got is None else str(got)
                     ws_ = '' if want is None else str(want)
-                    if gs == ws_:
+                    if gs == ws_ or (got is None and i in labels):
                         continue
                     try:
                         if float(gs) == float(ws_):
