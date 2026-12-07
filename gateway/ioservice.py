@@ -302,7 +302,7 @@ class Workspace:
 
     def sheets(self, ds):
         frames, _ = privacy.fk.raw_sheets(str(self.root / self.file_key(ds)))
-        return frames
+        return {s: layout.drop_repeated_headings(f) for s, f in frames.items()}
 
     def positions(self, ds):
         """Per sheet: the spreadsheet row of each data row, and the column letter of each column, as people see them

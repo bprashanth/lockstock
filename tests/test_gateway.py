@@ -1261,6 +1261,21 @@ class GatewayTest(unittest.TestCase):
         self.assertNotIn('totals_rows', tables['survey'])
 
 
+class RepeatedHeadings(unittest.TestCase):
+    def test_a_row_that_repeats_the_heading_is_dropped(self):
+        sys.path.insert(0, str(ROOT / 'gateway'))
+        import layout
+        import pandas as pd
+        f = pd.DataFrame([['A', '82', 'x'], ['School', 'Boys attendance (%).', ''], ['B', '77', 'y'],
+                          ['School', '', ''], ['School', '60', '']],
+                         columns=['School', 'Boys attendance (%)', 'Note'])
+        f.attrs['sheet_rows'] = [2, 3, 4, 5, 6]
+        g = layout.drop_repeated_headings(f)
+        # row 3 repeats the heading (full stop and blanks ignored); row 5 has one cell only; row 6 has data
+        self.assertEqual(g.attrs['sheet_rows'], [2, 4, 5, 6])
+        self.assertEqual(list(g['School']), ['A', 'B', 'School', 'School'])
+
+
 class SharedHostname(unittest.TestCase):
     def test_17_path_prefix_and_cloudflare_headers(self):
         """Behind https://<host>/lockstock: prefixed paths route, browser links keep the prefix, and each person's

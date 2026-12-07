@@ -68,6 +68,27 @@ def stray_summary(frame, rows, mask=lambda v: v, limit=12):
     return out[:limit], max(0, len(out) - limit)
 
 
+# ---------- the heading repeated inside the table ----------
+def _bare(v):
+    return str(v).strip().rstrip('.').strip()
+
+
+def drop_repeated_headings(frame):
+    """Rows that repeat the heading row (a second batch pasted below the first, headings and all) are not data:
+    drop a row when every filled cell equals its column's heading, ignoring spaces and full stops at the ends, and at
+    least two cells are filled. Anything less exact stays, and io_read lists it under labels_in_number_columns."""
+    if frame.empty or len(frame.columns) < 2:
+        return frame
+    heads = [_bare(c) for c in frame.columns]
+    keep = []
+    for i, row in enumerate(frame.itertuples(index=False, name=None)):
+        cells = [(_bare(v), h) for v, h in zip(row, heads) if v is not None and _bare(v) not in ('', 'nan', 'None')]
+        keep.append(not (len(cells) >= 2 and all(v == h for v, h in cells)))
+    if all(keep):
+        return frame
+    return _rows(frame, [i for i, k in enumerate(keep) if k], list(frame.columns))
+
+
 # ---------- the file's own formulas ----------
 def _norm(formula, row):
     """=SUM(O4:OK4) in row 4 -> =SUM(O{row}:OK{row}); other rows' references stay as they are."""

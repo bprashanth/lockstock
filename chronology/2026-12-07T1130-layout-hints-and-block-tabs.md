@@ -24,6 +24,13 @@ the 5 minutes.
   rare in survey exports; Textract-style tools work on page images in the cloud). The file's formulas are the
   library-backed signal; the shape rule (main columns empty, labels in number columns) covers files without them.
 
+- A row that repeats the heading row (every filled cell equals its heading, ends' spaces and full stops ignored, at
+  least two cells) is dropped when the file is read, so it never reaches SQL, counts or the review page. Corpus plus
+  idli-bench (473 files): 146 rows on 20 sheets, all looked at and all real repeated headings (survey batches, ledger
+  pages, a finance template's section headings). The field workbook's 48 repeated rows go and its number columns have
+  no labels left. The owner noted tiny rules make this brittle: todos/p2/layout-rules-are-small-guesses.md, and a
+  line in docs/LIMITATIONS.md.
+
 ## Checks
 - Corpus (344 layouts, 438 sheets): blocks guessed on 15 sheets, all looked at: footnotes, Source lines, TOTAL rows,
   a district sub-table, a notes row, a checks row. A first version also flagged 12 real rows with `NA` coordinates;
@@ -36,5 +43,5 @@ the 5 minutes.
   counted those 64 cells as overcoded). 52 files over the time budgets against 11 on 12-05, with io's untouched
   scanner 3x slower: the training jobs keep load at 6 to 7. Not separable from this change on this run; the formula
   read is 0.4 s on lipok and cached.
-- Tests: lockstock 36 (new: a survey workbook with formulas, totals, labels and a footnote, split and not split).
+- Tests: lockstock 37 (new: repeated heading rows); (new: a survey workbook with formulas, totals, labels and a footnote, split and not split).
 - Live gateway restarted twice; once my restart command killed itself and the gateway was down for about a minute.
