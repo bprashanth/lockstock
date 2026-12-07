@@ -1,5 +1,48 @@
+# Python & environments
 __pycache__/
-*.key
 *.pyc
+*.pyo
 .venv/
+.pytest_cache/
+.mypy_cache/
+*.egg-info/
+.DS_Store
+
+# Secrets, keys, and per-user configs
+*.key
+*.pem
+.env
+.env.*
+gateway.env
+keys.json
+openrouter.json
+io-*.json
+*secret*
+*credentials*
+
+# Live logs, wire captures, and runtime PII state
+*.log
+*.jsonl
+*.out
+*.pid
+*.duckdb
+*.duckdb.wal
+*.db
+*.sqlite
+*.sqlite3
+lockstock-data/
+wirelog/
+vault/
+raw/
+
+# Local scratch, benchmark outputs, and large/real data files
+.prompts/
 bench/out/
+*.xlsx
+*.xlsm
+*.xls
+*.pdf
+*.zip
+*.tar.gz
+*.parquet
+!tests/fixtures/household_survey.xlsx

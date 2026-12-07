@@ -71,7 +71,7 @@ gateway/gateway.py  (127.0.0.1:8871; restart: setsid bash gateway/ctl.sh restart
 | `~/lockstock-data/<tester>/workspace/ccproxy.log` | per model call: status, how many values were coded, scanner status |
 | `~/lockstock-data/<tester>/workspace/ccproxy-wire/*.json` | the coded request bodies as sent to the model (66). The newest, `a60098d1eee984552febf0bf.json`, has the whole chat: 131 messages |
 | `~/lockstock-data/<tester>/workspace/vault/session.json` | the vault: 5,675 values (2,232 VALUE, 1,237 NAME, 1,210 PLACE, 745 PHONE, 249 EMAIL) |
-| `~/lockstock-data/<tester>/workspace/datasets/<dataset_id>/` | the workbook `<workbook>.xlsx` (18 sheets, up to 1,000 rows each) and `meta.json` (the hide choices) |
+| `~/lockstock-data/<tester>/workspace/datasets/<dataset_id>/` | the tester's multi-sheet workbook `<workbook>.xlsx` (18 sheets, up to 1,000 rows each) and `meta.json` (the hide choices) |
 | `~/lockstock-data/<tester>/workspace/privacy.json` | the person's privacy settings |
 
 ## What the previous agent found (verify, don't trust)

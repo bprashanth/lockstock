@@ -49,6 +49,23 @@ gateway/ctl.sh config NAME 3      # NAME's Desktop file, US$3 budget: ~/lockstoc
   exports), `gateway.jsonl` and `usage.jsonl`. Keys are in `~/.config/lockstock/keys.json`, stored hashed.
 - `RAW=1 gateway/ctl.sh start` also keeps pre-masking captures. Use it only with synthetic data.
 
+### Runtime State & Live Logs (Outside Git)
+
+All live logs, user files, vaults, and credentials stay outside this repository (and are ignored in `.gitignore` so
+no PII or large runtime output can be committed):
+
+| On-disk path | Written by | Contents |
+| --- | --- | --- |
+| `~/lockstock-data/<person>/gateway.jsonl` | `gateway/gateway.py` (`Gateway.log`) | Per-request timing, token counts, HTTP/MCP tool telemetry (no raw prompt text) |
+| `~/lockstock-data/<person>/usage.jsonl` | `gateway/gateway.py` (`UsageTap`) | Per-turn upstream token usage and USD spend against budget |
+| `~/lockstock-data/<person>/workspace/` | `gateway/ioservice.py` (`Workspace`) | Uploaded spreadsheets (`datasets/`), consent `meta.json`, `vault/session.json`, `active_scope.json`, `pii_choices.json`, published `minis/`, and `exports/` |
+| `~/lockstock-data/<person>/raw/` | `gateway/gateway.py` (`--raw-log` / `RAW=1`) | Pre-masking wire captures (synthetic test accounts only) |
+| `~/lockstock-data/run/gateway.out` & `gateway.pid` | `gateway/ctl.sh` | Background gateway stdout/stderr log and PID file |
+| `~/lockstock-data/run/io-<person>.json` | `gateway/ctl.sh config` / `gateway/gateway.py event-config` | Per-person Claude Desktop config holding their IO key and Cloudflare token |
+| `~/.config/lockstock/keys.json` & `gateway.env` | `gateway/gateway.py` (`Keys`) / operator | Hashed user keys, budgets, and gateway environment settings |
+| `~/.config/idlisseus/openrouter.json` | Operator | Upstream `idli-remote` API key |
+| `bench/out/` (local only, gitignored) | `bench/` scripts | Benchmark JSONL logs and run outputs |
+
 ## Layout
 
 - `gateway/gateway.py`: the gateway. It speaks Anthropic's API, checks IO keys and budgets, routes models, and

@@ -50,7 +50,7 @@ Desktop), and four hard workbooks went through the real Desktop app with screens
 | Hidden values on the wire after the Desktop runs | | 0 of 3,321 |
 | Money | | $0.19 of $10 |
 
-Screenshots: docs/shots 143 to 151. Details and the run-by-run table:
+Screenshots: docs/shots 143-144 and 146-151. Details and the run-by-run table:
 [chronology/2026-12-04T0230-overnight-bench-results.md](../chronology/2026-12-04T0230-overnight-bench-results.md) and
 [the checkpoint before it](../chronology/2026-12-03T2355-overnight-bench-checkpoint.md).
 
