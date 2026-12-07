@@ -17,6 +17,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote
 
 from lib import privacy  # io/desktop/lib, put on sys.path by gateway.py
+import layout
 from lib.privacy_engine.pseudonymize import PseudonymMap, TOKEN_RE, normalise
 
 POLICY_VERSION = 1
@@ -32,6 +33,11 @@ DONUT_MIN_M, DONUT_MAX_M = 500.0, 2000.0
 MAX_ROWS = 200  # rows the model sees per query
 FULL_ROWS = 200_000  # rows a person's export or dashboard gets (the model never sees these)
 PREVIEW_ROWS = 100  # rows per sheet on the review page
+LAYOUT_NOTE = (' From the file itself, where present: computed_columns are formulas the sheet uses in every row '
+               '({row} is the same row; read them before reconstructing a total); totals_rows add up the rows above, '
+               'so leave them out of sums; other_blocks are rows below the main table that look like a separate '
+               'table or notes (filter them out with _row); labels_in_number_columns lists text cells in number '
+               'columns, which are empty (NULL) in SQL so the column sums as numbers.')
 
 
 REASONS = [('identifier', 'Its heading says it identifies someone'), ('validator', 'Looks like phone numbers or IDs'),
@@ -306,12 +312,49 @@ class Workspace:
 
         def build():
             out = {}
-            for sheet, frame in self.sheets(ds).items():
+            for sheet, frame in self._split(ds, self.sheets(ds)).items():
                 rows = frame.attrs.get('sheet_rows') or list(range(2, len(frame) + 2))
                 cols = frame.attrs.get('sheet_cols') or list(range(len(frame.columns)))
                 out[sheet] = (rows, {str(c): get_column_letter(j + 1) for c, j in zip(frame.columns, cols)})
             return out
         return self._cached('positions', ds, build)
+
+    def layout(self, ds):
+        """Per sheet of the file as uploaded: guessed blocks of rows that look like a separate table (each with an id,
+        a name and why), the file's computed columns and totals rows (from its formulas). See layout.py."""
+        def build():
+            raw = self.sheets(ds)
+            vault = self._cached('vault', None, self.vault)
+            try:
+                forms = layout.formulas(self.root / self.file_key(ds), raw, mask=lambda v: self.mask_value(v, vault))
+            except Exception:  # noqa: BLE001  formulas are hints; a file we can't read them from loses only those
+                forms = {}
+            out = {}
+            for sheet, frame in raw.items():
+                rows = frame.attrs.get('sheet_rows') or list(range(2, len(frame) + 2))
+                f = forms.get(sheet) or {}
+                found = layout.blocks(frame, f.get('totals_rows') or {})
+                for b in found:
+                    b['id'], b['name'] = layout.block_id(sheet, rows, b), layout.block_name(sheet, rows, b)
+                    b['rows'] = [rows[i] for i in b['index']]
+                out[sheet] = {'blocks': found, 'computed': f.get('computed') or [],
+                              'totals_rows': [rows[i] for i in (f.get('totals_rows') or {})],
+                              'totals_example': next(iter((f.get('totals_rows') or {}).values()), None)}
+            return out
+        return self._cached('layout', ds, build)
+
+    def split_confirmed(self, ds):
+        """Blocks the person confirmed as separate tables on the review page."""
+        return set(((self.meta(ds).get('consent') or {}).get('split')) or ())
+
+    def _split(self, ds, frames):
+        """Confirmed blocks become tables of their own (same columns, same coding); the rest is as uploaded."""
+        confirmed = self.split_confirmed(ds)
+        if not confirmed:
+            return frames
+        found = {s: v['blocks'] for s, v in self.layout(ds).items()}
+        rows = {s: f.attrs.get('sheet_rows') or list(range(2, len(f) + 2)) for s, f in self.sheets(ds).items()}
+        return layout.split(frames, found, confirmed, lambda s: rows[s])
 
     @staticmethod
     def layout_key(columns):
@@ -369,7 +412,7 @@ class Workspace:
             out[sheet] = rows
         return out
 
-    def approve(self, ds, columns, geo_modes=None):
+    def approve(self, ds, columns, geo_modes=None, split=None):
         """Record the person's choice, 3-class column tiers, and activate this collection's vault scope."""
         with self.lock:
             meta = self.meta(ds)
@@ -396,6 +439,10 @@ class Workspace:
                                'hidden': sorted(c for c, v in columns.items() if v),
                                'tiers': tiers,
                                **({'geo_modes': modes} if modes else {})}
+            known = {b['id'] for v in self.layout(ds).values() for b in v['blocks']}
+            chosen = sorted(set(split or ()) & known)
+            if chosen:
+                meta['consent']['split'] = chosen
             meta['layouts'] = {sheet: self.layout_key(frame.columns) for sheet, frame in sheets.items()}
             self.save_meta(ds, meta)
             self.activate_scope(ds, merge=False)
@@ -563,6 +610,8 @@ class Workspace:
                 frame[c] = fake
                 synthetic.add(str(c))
             out[sheet] = frame
+        if not preview:
+            out = self._split(ds, out)
         return out, synthetic, donut
 
     def preview(self, ds, hidden, n=PREVIEW_ROWS, geo_modes=None):
@@ -636,6 +685,7 @@ class Workspace:
                                      **profile(frame[c], vault, self)} for c in cols],
                         'sample_rows': rows,
                     })
+            self._describe_layout(ds, sheets, frames, positions, vault)
             out = {'dataset': ds, 'file': meta['file'], 'sheets': sheets}
             if compact:
                 out['summary_only'] = True
@@ -645,7 +695,7 @@ class Workspace:
                     'and sample rows for the specific sheet(s) you need, or query any table directly with io_execute. '
                     'Coded columns hold codes (NAME_001...): use them as-is in SQL and in pages. Synthetic columns '
                     'hold made-up numbers of the right shape; for real numbers use io_export or io_publish. '
-                    'Every table also has a _row column for spreadsheet row citations.'
+                    'Every table also has a _row column for spreadsheet row citations.' + LAYOUT_NOTE
                 )
             else:
                 if req_tables is not None and not sheets:
@@ -660,11 +710,47 @@ class Workspace:
                     'them with counts (values), and number columns give min and max: use these instead of a query '
                     'per column. Every table also has a _row column: the '
                     'row number in the spreadsheet. To cite a cell, put the column\'s excel_column before it (E and '
-                    '_row 15 is E15). Blank and title rows are not in the tables, so never count rows yourself.'
+                    '_row 15 is E15). Blank and title rows are not in the tables, so never count rows yourself.' + LAYOUT_NOTE
                 )
             return out
 
         return self._cached(('describe', req_tables, sample), ds, build)
+
+    def _describe_layout(self, ds, sheets, frames, positions, vault):
+        """What the file's layout tells the model, per table: computed columns and totals rows from its formulas,
+        blocks of rows that look like a separate table (unless the person already split them out), and number
+        columns whose stray labels are empty in SQL. A survey sheet took 67 queries to understand without these
+        (2026-12-07)."""
+        try:
+            lay = self.layout(ds)
+        except Exception:  # noqa: BLE001  hints only
+            return
+        confirmed = self.split_confirmed(ds)
+        for entry in sheets:
+            sheet, frame = entry['sheet'], frames.get(entry['sheet'])
+            if frame is None:
+                continue
+            info = lay.get(sheet)
+            if info is None:
+                parent = next((p for p, v in lay.items() if any(b['name'] == sheet for b in v['blocks'])), None)
+                if parent:
+                    entry['split_from'] = parent
+            else:
+                if info['computed']:
+                    entry['computed_columns'] = [{k: c[k] for k in ('column', 'excel_column', 'formula')}
+                                                 for c in info['computed'][:30]]
+                left = [b for b in info['blocks'] if b['id'] not in confirmed]
+                gone = {r for b in info['blocks'] if b['id'] in confirmed for r in b['rows']}
+                totals = [r for r in info['totals_rows'] if r not in gone]
+                if totals:
+                    entry['totals_rows'] = {'rows': totals, 'example': info['totals_example']}
+                if left:
+                    entry['other_blocks'] = [{'rows': f"{b['rows'][0]}-{b['rows'][-1]}", 'why': b['why'],
+                                              'columns_filled': len(b['columns'])} for b in left]
+            rows = positions.get(sheet, ([],))[0]
+            stray, more = layout.stray_summary(frame, rows, mask=lambda v: self.mask_value(v, vault))
+            if stray:
+                entry['labels_in_number_columns'] = stray + ([{'more_columns': more}] if more else [])
 
     @staticmethod
     def _is_catalog_query(sql, user_tables):
@@ -696,7 +782,7 @@ class Workspace:
             self.activate_scope(ds, merge=True)
             frames, _, _ = self._cached('frames', ds, lambda: self.model_frames(ds))
         else:
-            frames = self.sheets(ds)
+            frames = self._split(ds, self.sheets(ds))
             sql = TOKEN_RE.sub(lambda m: full.display.get(m.group(), m.group()).replace("'", "''"), sql)
         if re.search(r'\b(attach|copy|install|load|export|import|pragma|set|create|insert|update|delete|drop|alter|call)\b',
                      re.sub(r"'[^']*'", "''", sql), re.I):
@@ -709,11 +795,8 @@ class Workspace:
                 rows = positions[sheet][0]
                 if '_row' not in frame.columns and len(rows) == len(frame):
                     frame['_row'] = rows
-                for c in frame.columns:  # clean numeric columns become numbers; "Rs 8,500" stays text
-                    conv = frame[c].replace('', None)
-                    num = pd.to_numeric(conv, errors='coerce')
-                    if conv.notna().sum() and num.notna().sum() == conv.notna().sum():
-                        frame[c] = num
+                # number columns become numbers, a few stray labels ('NA', 'seed') empty; "Rs 8,500" stays text
+                frame = layout.sql_frame(frame)
                 con.register(table_name(sheet), frame)
             # A CSV's one table is 'csv'; the model often writes the file's name instead (FROM sphabt, FROM
             # "10_data-predictor-effect"), fails once and retries (5 of 63 bench chats, 2026-12-04). Accept both.
@@ -835,6 +918,10 @@ thead th.rn{{z-index:4}}
 th.qhint{{box-shadow:inset 0 -2px 0 rgba(139,179,217,.55)}} th.qhint .why{{color:#8bb3d9}}
 thead tr.names th:not(.rn):hover{{box-shadow:inset 0 -2px 0 var(--hi)}}
 td.tok{{background:var(--hibg);color:var(--hi)}}
+td.odd{{background:rgba(224,122,122,.16);color:#e8a0a0}} tr.blk td:not(.rn){{background:rgba(139,179,217,.09)}}
+#tabs button.guess{{border-style:dashed}}
+#blockbar{{display:none;align-items:center;gap:12px;padding:10px 18px;border-bottom:1px solid var(--line);font-size:13px;background:var(--panel)}}
+#blockbar.on{{display:flex}} #blockbar .why{{color:#8bb3d9}}
 #bar{{display:flex;align-items:center;gap:10px;padding:12px 18px;border-top:1px solid var(--line)}}
 #bar .note{{font-size:12.5px;margin-right:auto;max-width:720px;line-height:1.45}}
 .card{{max-width:640px;margin:12vh auto;padding:0 24px}} .card h1{{font-size:22px;margin:0 0 6px;font-weight:600}}
@@ -856,6 +943,7 @@ const D = JSON.parse(document.getElementById('data').textContent);
 const $ = s => document.querySelector(s);
 const esc = t => String(t ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const hidden = new Set(D.hidden);
+const split = new Set(D.split || []);
 const geoSet = new Set(D.geo || []);
 const quasiSet = new Set(D.quasi || []);
 const geoModes = Object.assign({}, D.geoModes || {});
@@ -892,7 +980,19 @@ function showGeoMenu(col, anchor){
 document.addEventListener('click', e => { if (openGeo && !e.target.closest('#geo-pop') && !e.target.closest('thead th[data-c]')) closeGeo(); });
 function render(){
   const s = D.sheets[tab];
-  $('#tabs').innerHTML = D.sheets.length > 1 ? D.sheets.map((x, i) => `<button type=button class="${i === tab ? 'on' : ''}" data-i="${i}">${esc(x.name)}</button>`).join('') : '';
+  $('#tabs').innerHTML = D.sheets.length > 1 ? D.sheets.map((x, i) => {
+    const guess = x.block && !split.has(x.block);
+    return `<button type=button class="${i === tab ? 'on' : ''} ${guess ? 'guess' : ''}" data-i="${i}" title="${guess ? 'Our guess: a separate table' : ''}">${esc(x.name)}${guess ? '?' : ''}</button>`;
+  }).join('') : '';
+  const bb = $('#blockbar');
+  if (s.block) {
+    const yes = split.has(s.block);
+    bb.className = 'on';
+    bb.innerHTML = yes
+      ? `<span>Separate table for Claude.</span><button type=button id=blk>Undo</button>`
+      : `<span>Looks like a separate table: <span class=why>${esc(s.blockWhy.join('; '))}</span>. If not confirmed, sent as part of ${esc(s.parent)}.</span><button type=button class=go id=blk>Separate table</button>`;
+    $('#blk').onclick = () => { yes ? split.delete(s.block) : split.add(s.block); render(); };
+  } else { bb.className = ''; bb.innerHTML = ''; }
   document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => { closeGeo(); tab = +b.dataset.i; render(); });
   const p = preview && preview[s.name];
   $('#mode').innerHTML = p ? '<span style="color:var(--hi)">Preview: what Claude sees</span>'
@@ -930,9 +1030,14 @@ function render(){
   const rows = p ? p.rows : s.rows;
   rows.forEach((row, ri) => {
     const ch = p ? new Set(p.changed[ri]) : null;
-    h += `<tr><td class=rn>${ri + 1}</td>` + row.map((v, ci) => {
-      const k = p ? (ch.has(ci) ? 'tok' : '') : cls(s.columns[ci]);
-      return `<td class="${k}">${esc(String(v ?? '').slice(0, 120))}</td>`;
+    const bid = !p && s.blockRows && s.blockRows[ri];
+    const rcls = bid ? 'blk' : '';
+    const rtip = bid ? ` title="${esc(split.has(bid) ? 'Sent as its own table' : 'Maybe a separate table: see its tab')}"` : '';
+    h += `<tr class="${rcls}"${rtip}><td class=rn>${(s.rowNums && s.rowNums[ri]) || ri + 1}</td>` + row.map((v, ci) => {
+      let k = p ? (ch.has(ci) ? 'tok' : '') : cls(s.columns[ci]);
+      const odd = !p && s.odd && s.odd[ci] && s.odd[ci].includes(ri);
+      if (odd) k += ' odd';
+      return `<td class="${k}"${odd ? ' title="Not a number: empty in sums"' : ''}>${esc(String(v ?? '').slice(0, 120))}</td>`;
     }).join('') + '</tr>';
   });
   $('#grid').innerHTML = h + '</tbody></table>';
@@ -952,7 +1057,8 @@ function render(){
   const shown = rows.length < s.total ? `First ${rows.length} of ${s.total} rows` : `${s.total} rows`;
   $('#note').innerHTML = p
     ? esc(shown) + ' - orange cells are masked for Claude.'
-    : esc(shown) + ` - <b>${here}</b> of ${s.columns.length} columns hidden` + (hidden.size > here ? ` (${hidden.size} across file)` : '');
+    : esc(shown) + ` - <b>${here}</b> of ${s.columns.length} columns hidden` + (hidden.size > here ? ` (${hidden.size} across file)` : '')
+      + (s.oddTotal ? ` - <span style="color:#e8a0a0">${s.oddTotal} text cells in number columns</span>` : '');
   $('#preview').style.display = p ? 'none' : '';
   $('#back').style.display = p ? '' : 'none';
 }
@@ -978,7 +1084,8 @@ $('#form').onsubmit = e => {
             $('#note').textContent = 'Coding file...'; }
   const hInputs = [...hidden].map(c => `<input type=hidden name=hide value="${esc(c)}">`).join('');
   const gInputs = [...hidden].filter(c => geoSet.has(c)).map(c => `<input type=hidden name=geo_mode value="${esc(c + '=' + (geoModes[c] || 'donut'))}">`).join('');
-  $('#hide').innerHTML = hInputs + gInputs;
+  const sInputs = [...split].map(b => `<input type=hidden name=split value="${esc(b)}">`).join('');
+  $('#hide').innerHTML = hInputs + gInputs + sInputs;
 };
 render();
 """
@@ -1024,10 +1131,31 @@ def consent_page(ws, ds, token, sugg, n=PREVIEW_ROWS, editing=False, drop_url=No
     d = review_defaults(ws, ds, sugg)
     geo_cols, quasi_cols, tiers = d['geo'], d['quasi'], d['tiers']
     sheets = []
+    try:
+        lay = ws.layout(ds)
+    except Exception:  # noqa: BLE001  the page works without the layout guesses
+        lay = {}
     for sheet, frame in ws.sheets(ds).items():
+        nums = frame.attrs.get('sheet_rows') or list(range(2, len(frame) + 2))
+        odd, odd_total = {}, 0
+        for j, c in enumerate(frame.columns):  # labels in number columns: empty in Claude's sums
+            idx = layout.stray_text(frame[c]) or []
+            odd_total += len(idx)
+            if any(i < n for i in idx):
+                odd[j] = [i for i in idx if i < n]
+        blocks = (lay.get(sheet) or {}).get('blocks') or []
         sheets.append({'name': sheet, 'columns': [str(c) for c in frame.columns], 'total': len(frame),
                        'rows': [[jsonable(v) for v in r] for r in frame.head(n).itertuples(index=False)],
+                       'rowNums': nums[:n], 'odd': odd, 'oddTotal': odd_total,
+                       'blockRows': {i: b['id'] for b in blocks for i in b['index'] if i < n},
                        'why': d['why'].get(sheet, {})})
+        for b in blocks:  # our guess: rows below the table that look like a table of their own
+            part = frame.iloc[b['index']][[c for c in frame.columns if str(c) in set(b['columns'])]]
+            sheets.append({'name': b['name'], 'block': b['id'], 'parent': sheet, 'blockWhy': b['why'],
+                           'columns': [str(c) for c in part.columns], 'total': len(part),
+                           'rows': [[jsonable(v) for v in r] for r in part.head(n).itertuples(index=False)],
+                           'rowNums': b['rows'][:n], 'odd': {}, 'oddTotal': 0, 'blockRows': {},
+                           'why': d['why'].get(sheet, {})})
     saved = (meta.get('consent') or {}) if editing and ws.approved(ds) else None
     if saved is not None:
         hidden = sorted(saved.get('hidden') or [])
@@ -1036,14 +1164,15 @@ def consent_page(ws, ds, token, sugg, n=PREVIEW_ROWS, editing=False, drop_url=No
     else:
         hidden = d['hidden']
         geo_modes = d['geo_modes']
-    data = json.dumps({'sheets': sheets, 'hidden': hidden, 'geo': sorted(geo_cols),
+    split = sorted((saved or {}).get('split') or [])
+    data = json.dumps({'sheets': sheets, 'hidden': hidden, 'geo': sorted(geo_cols), 'split': split,
                        'quasi': sorted(quasi_cols),
                        'geoModes': geo_modes, 'tiers': tiers},
                       ensure_ascii=False).replace('<', '\\u003c')
     back_link = f'<a href="{html.escape(drop_url)}" class=dim style="font-size:13px;text-decoration:none">&lt;- Files</a>' if drop_url else ''
     go_label = 'Update choices' if editing else 'Share with codes'
     body = f"""<div id=top>{back_link}<span class=file>{html.escape(meta['file'])}</span><div id=tabs></div><span id=mode></span></div>
-<div id=grid></div><div id=geo-pop></div>
+<div id=blockbar></div><div id=grid></div><div id=geo-pop></div>
 <form id=form method=post><div id=bar><span id=note class="note dim"></span><span id=hide></span>
 <button type=button id=preview>Preview</button><button type=button id=back style="display:none">Back</button>
 <button name=action value=cancel>Cancel</button><button class=go name=action value=approve>{go_label}</button></div></form>
@@ -1282,7 +1411,7 @@ def handle_public(gw, h, path):
                         c, m = item.rsplit('=', 1)
                         if c in cols and m in ('donut', 'synthetic'):
                             gmodes[c] = m
-                ws.approve(parts[2], cols, geo_modes=gmodes)
+                ws.approve(parts[2], cols, geo_modes=gmodes, split=form.get('split', []))
                 if editing:
                     return send_html(h, 200, done_page('Choices updated.', sub='Return to Claude.',
                                                        queue=True, back_url=drop_url))
@@ -1322,7 +1451,7 @@ def handle_public(gw, h, path):
                 if ds not in v['datasets']:
                     return send_json(h, 403, {'error': 'not part of this mini'})
                 out = {}
-                for sheet in ws.sheets(ds):
+                for sheet in ws._split(ds, ws.sheets(ds)):
                     out[table_name(sheet)] = ws.query(ds, f'SELECT * FROM "{table_name(sheet)}"', mask=False, limit=FULL_ROWS)
                 return send_json(h, 200, out)
             if len(parts) == 4 and parts[3] == 'manifest.webmanifest':  # installable as an app (PWA)

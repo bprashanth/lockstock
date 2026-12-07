@@ -1170,6 +1170,96 @@ class GatewayTest(unittest.TestCase):
                                          {'role': 'user', 'content': 'Thanks, and the average score?'}])
         self.assertNotIn('IO note', text)
 
+    def test_36_rows_below_the_table_and_labels_in_number_columns(self):
+        """A survey sheet: 8 households, a totals row and a within/outside split with labels in the cost columns, then
+        a footnote (lipok.xlsx, 2026-12-07: the labels made cost columns text, sums failed, 67 queries). The labels are
+        empty in SQL so sums work; io_read names the file's formulas, the totals rows and the blocks below the table;
+        the review page offers the blocks as tabs; a confirmed block becomes a table of its own."""
+        import io as _io
+        import zipfile
+        import openpyxl
+
+        def workbook(title):
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.title = 'Survey'
+            ws.append([title])
+            ws.append(['Village', 'Seed cost', 'Fertiliser cost', 'Total'])
+            values = {}
+            for r in range(3, 11):
+                seed, fert = 100 * r, 10 * r
+                ws.append([f'Village {r}', seed, fert, f'=B{r}+C{r}'])
+                values[f'D{r}'] = seed + fert
+            ws.append(['', '=SUM(B3:B10)', '=SUM(C3:C10)', '=SUM(D3:D10)'])
+            values.update({'B11': sum(100 * r for r in range(3, 11)), 'C11': sum(10 * r for r in range(3, 11)),
+                           'D11': sum(110 * r for r in range(3, 11))})
+            ws.append(['', 'within village', 'within village', ''])
+            ws.append(['', 'outside village', 'outside village', ''])
+            ws.append(['Source: field survey'])
+            buf = _io.BytesIO()
+            wb.save(buf)
+            zin, out = zipfile.ZipFile(buf), _io.BytesIO()
+            with zipfile.ZipFile(out, 'w') as zout:  # openpyxl writes no cached values; Excel would have them
+                for item in zin.namelist():
+                    data = zin.read(item)
+                    if item == 'xl/worksheets/sheet1.xml':
+                        data = re.sub(rb'<c r="([A-Z]+\d+)"><f>([^<]*)</f><v></v>',
+                                      lambda m: b'<c r="%s"><f>%s</f><v>%d</v>' % (m[1], m[2], values[m[1].decode()]),
+                                      data)
+                    zout.writestr(item, data)
+            return out.getvalue()
+
+        cfg_file = self.tmp / 'pia.json'
+        subprocess.run([PY, '-I', str(ROOT / 'gateway' / 'gateway.py'), 'event-config', 'pia', '--out', str(cfg_file)],
+                       env=self.env, check=True, capture_output=True)
+        mcp_path = json.loads(cfg_file.read_text())['managedMcpServers'][0]['url'].split(str(self.port), 1)[1]
+        tool = lambda n, a=None: json.loads(json.loads(self.req('POST', mcp_path, {'jsonrpc': '2.0', 'id': 1,
+            'method': 'tools/call', 'params': {'name': n, 'arguments': a or {}}})[2])['result']['content'][0]['text'])
+
+        def share(title, split=()):
+            tool('io_add_file')
+            t = json.loads((self.tmp / 'data' / 'pia' / 'workspace' / 'drop.json').read_text())['token']
+            url = json.loads(self.req('POST', f'/drop/pia?t={t}', raw=workbook(title),
+                                      headers={'X-IO-Filename': f'{title}.xlsx'})[2])['next']
+            page = self.req('GET', url)[2].decode()
+            data = json.loads(re.search(r'<script id=data type="application/json">(.*?)</script>', page, re.S)[1])
+            form = 'action=approve' + ''.join('&split=' + urllib.parse.quote(b) for b in split)
+            self.req('POST', url, raw=form.encode(), headers={'Content-Type': 'application/x-www-form-urlencoded'})
+            ds = next(d['dataset'] for d in tool('io_files')['datasets'] if d['file'] == f'{title}.xlsx')
+            return ds, data
+
+        import urllib.parse
+        ds, data = share('Costs')
+        tabs = {s['name']: s for s in data['sheets']}
+        self.assertIn('Survey rows 11-13', tabs)
+        self.assertIn('Survey rows 14-14', tabs)
+        self.assertIn('totals of the rows above', tabs['Survey rows 11-13']['blockWhy'])
+        survey = tabs['Survey']
+        self.assertEqual(survey['rowNums'][:2], [3, 4])
+        self.assertEqual(survey['oddTotal'], 4)  # the four labels; 'Source: field survey' is not in a number column
+        self.assertEqual(sorted(set(survey['blockRows'].values())), ['Survey!11-13', 'Survey!14-14'])
+
+        # not confirmed: sent as today, but the labels no longer break sums, and io_read says what the rows are
+        q = lambda ds, sql: tool('io_execute', {'dataset': ds, 'sql': sql})
+        self.assertEqual(q(ds, 'SELECT sum("Seed cost") FROM survey WHERE _row <= 10')['rows'], [[5200]])
+        self.assertEqual(q(ds, 'SELECT count(*) FROM survey')['rows'], [[12]])
+        info = next(s for s in tool('io_read', {'dataset': ds})['sheets'] if s['table'] == 'survey')
+        self.assertIn({'column': 'Total', 'excel_column': 'D', 'formula': '=B{row}+C{row}'}, info['computed_columns'])
+        self.assertEqual(info['totals_rows']['rows'], [11])
+        self.assertEqual([b['rows'] for b in info['other_blocks']], ['11-13', '14-14'])
+        self.assertEqual({c['column'] for c in info['labels_in_number_columns']}, {'Seed cost', 'Fertiliser cost'})
+
+        # confirmed: the blocks are tables of their own and the households table is only households
+        ds2, _ = share('Costs2', split=['Survey!11-13', 'Survey!14-14'])
+        self.assertEqual(q(ds2, 'SELECT count(*), sum("Seed cost") FROM survey')['rows'], [[8, 5200]])
+        self.assertEqual(q(ds2, 'SELECT _row, "Seed cost" FROM survey_rows_11_13 ORDER BY _row')['rows'],
+                         [[11, '5200'], [12, 'within village'], [13, 'outside village']])
+        self.assertEqual(q(ds2, 'SELECT "Village" FROM survey_rows_14_14')['rows'], [['Source: field survey']])
+        tables = {s['table']: s for s in tool('io_read', {'dataset': ds2})['sheets']}
+        self.assertEqual(tables['survey_rows_11_13'].get('split_from'), 'Survey')
+        self.assertNotIn('other_blocks', tables['survey'])
+        self.assertNotIn('totals_rows', tables['survey'])
+
 
 class SharedHostname(unittest.TestCase):
     def test_17_path_prefix_and_cloudflare_headers(self):
@@ -1222,6 +1312,7 @@ class SharedHostname(unittest.TestCase):
             proc.wait(5)
             fake.shutdown()
             shutil.rmtree(tmp, ignore_errors=True)
+
 
 
 class UnsignedThinking(unittest.TestCase):
