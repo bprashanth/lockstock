@@ -26,7 +26,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'gateway'))
-sys.path.insert(0, str(ROOT.parent / 'io' / 'desktop'))
+sys.path.insert(0, str(ROOT))
 
 import openpyxl
 import pandas as pd

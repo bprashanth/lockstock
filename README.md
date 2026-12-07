@@ -28,10 +28,9 @@ Organiser steps and what is and isn't tested yet: [docs/events.md](docs/events.m
 
 ## Running IO (organisers and developers)
 
-Needs Python 3.12, [uv](https://docs.astral.sh/uv/) and `../io` checked out beside this repo. Lockstock has its
-own packages; from io it uses only the privacy and file-reading code (10 files in `io/desktop/lib`: `ccproxy`,
-`privacy`, `privacy_engine/`, `filekit`, `maskcopy`, `wirelog`; set `IO_DESKTOP` to use another checkout). Tested
-with io `4ea7a0cf`.
+Needs Python 3.12 and [uv](https://docs.astral.sh/uv/). Lockstock is standalone: its own `.venv` and the 11 privacy
+and file-reading modules vendored in `lib/` (copied from `../io` `acumen_v0` at `2096b07b`; set `IO_DESKTOP` to test
+against another `io/desktop` checkout).
 
 ```
 uv venv && uv pip install -r requirements.txt     # once: makes .venv here

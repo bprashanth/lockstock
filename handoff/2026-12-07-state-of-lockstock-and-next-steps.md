@@ -13,9 +13,9 @@
   - `.gitignore` now blocks secrets, keys, per-user configs (`io-*.json`), live logs (`*.jsonl`, `*.log`, `*.out`), DuckDB/SQLite files, `.prompts/`, `bench/out/`, and real `.xlsx` files (keeping only `!tests/fixtures/household_survey.xlsx`).
   - `README.md` documents all on-disk runtime state and live log locations.
   - Tests: `.venv/bin/python -m unittest tests/test_gateway.py` -> **37/37 passing**.
-- **`../io`** (`/home/beeps/src/github.com/bprashanth/io`, branch `acumen_v0`, HEAD `9e4344bc`):
-  - **IMPORTANT:** Contains ~22 local commits (from Dec 2 through Dec 7) that `lockstock` directly relies on. They are **not yet pushed** to `../io`'s remote.
-  - Tests: `(cd ../io/desktop && .venv/bin/pytest lib/test_privacy.py lib/test_ccproxy.py tests/test_minisql.py tests/test_unmask.py -q)` (note: `tests/test_maskcopy.py` had 1 pre-existing failure noted in the Dec 5 chronology).
+- **`../io`** (`/home/beeps/src/github.com/bprashanth/io`, branch `acumen_v0`, HEAD `2096b07b`):
+  - Cleaned with `declaude`, verified (145/145 pytest passing), and pushed to `origin/acumen_v0`.
+  - The 11 shared privacy modules (`ccproxy.py`, `privacy.py`, `filekit.py`, `maskcopy.py`, `wirelog.py`, `privacy_engine/`) are now also vendored directly inside `lockstock/lib/`, making `lockstock` 100% standalone (with `IO_DESKTOP` still supported as an override for cross-repo testing).
 - **Live gateway:** Running on `127.0.0.1:8871` (`/health` -> `{"ok": true}`), exposed at `https://silo.idli.cc/lockstock` behind Cloudflare Access.
   - Restart: `setsid bash gateway/ctl.sh restart`
   - Issue a user config: `bash gateway/ctl.sh config <name> <budget_usd>` (writes `~/lockstock-data/run/io-<name>.json`).
@@ -70,8 +70,8 @@ Between 2026-12-03 night and 2026-12-07 morning, Claude Code ran an adaptive wea
 
 ## 3. Critical Review: Architectural Risks & Open Gaps
 
-1. **`../io` is unpushed and unpinned:**
-   - `lockstock` on GitHub `main` depends on ~22 unpushed commits in `../io` (`acumen_v0` up to `9e4344bc`). Anyone cloning `lockstock` alone against an older `../io` will break. Decide with the owner whether to push `../io`, vendor the 10 shared library files, or pin a submodule/package commit.
+1. **Syncing vendored `lib/` with `../io`:**
+   - Resolved the unpushed dependency risk by both pushing `../io` (`origin/acumen_v0` at `2096b07b`) and vendoring the 11 privacy modules into `lockstock/lib/`. When making future fixes in `lib/`, remember to keep `../io/desktop/lib` in sync if both repos are still active.
 2. **Heuristic creep in `gateway/layout.py` (263 lines):**
    - Documented honestly in [todos/p2/layout-rules-are-small-guesses.md](../todos/p2/layout-rules-are-small-guesses.md) and [docs/LIMITATIONS.md](../docs/LIMITATIONS.md). The four rules (repeated headings, stray labels, bottom blocks, 80% formula thresholds) work cleanly on the 344-layout corpus today, but have cliff thresholds and interact with each other. **Rule for next agent:** do not add more one-off layout rules per file. If layout misses matter, replace them with a single row-outlier distance score confirmed by the user on the Review page.
 3. **No browser-only chat UI yet (Intel Mac gap):**

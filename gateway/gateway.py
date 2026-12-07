@@ -5,7 +5,7 @@ It checks the person's IO key, picks their workspace, and hands the request to i
 (io/desktop/lib/ccproxy.py), which codes private values going out and restores them coming back. The upstream
 credential (idli-remote) is added here and never reaches the person's computer.
 
-Run: .venv/bin/python -I gateway/gateway.py serve --port 8870   (make .venv from requirements.txt; io's code from ../io)
+Run: .venv/bin/python -I gateway/gateway.py serve --port 8870   (make .venv from requirements.txt; standalone)
 """
 import argparse
 import datetime as dt
@@ -23,7 +23,7 @@ import time
 from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
-IO_DESKTOP = Path(os.environ.get('IO_DESKTOP', ROOT.parent / 'io' / 'desktop')).resolve()
+IO_DESKTOP = Path(os.environ['IO_DESKTOP']).resolve() if os.environ.get('IO_DESKTOP') else ROOT
 sys.path.insert(0, str(IO_DESKTOP))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lib import ccproxy, privacy  # noqa: E402
