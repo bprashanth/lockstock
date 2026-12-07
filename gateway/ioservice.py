@@ -998,7 +998,7 @@ function render(){
   $('#mode').innerHTML = p ? '<span style="color:var(--hi)">Preview: what Claude sees</span>'
                            : '<span class=dim>Click a column to hide or show it</span>';
   const cls = c => hidden.has(c) ? 'hid' : '';
-  let h = '<table><thead><tr class=letters><th class=rn></th>' + s.columns.map((c, i) => `<th class="col ${cls(c)}" data-c="${i}">${letter(i)}</th>`).join('') + '</tr>';
+  let h = '<table><thead><tr class=letters><th class=rn></th>' + s.columns.map((c, i) => `<th class="col ${cls(c)}" data-c="${i}">${(s.letters && s.letters[i]) || letter(i)}</th>`).join('') + '</tr>';
   h += '<tr class=names><th class=rn></th>' + s.columns.map((c, i) => {
     const isGeo = geoSet.has(c);
     const isQuasi = quasiSet.has(c);
@@ -1135,8 +1135,11 @@ def consent_page(ws, ds, token, sugg, n=PREVIEW_ROWS, editing=False, drop_url=No
         lay = ws.layout(ds)
     except Exception:  # noqa: BLE001  the page works without the layout guesses
         lay = {}
+    from openpyxl.utils import get_column_letter
     for sheet, frame in ws.sheets(ds).items():
         nums = frame.attrs.get('sheet_rows') or list(range(2, len(frame) + 2))
+        at = frame.attrs.get('sheet_cols') or list(range(len(frame.columns)))
+        letters = {str(c): get_column_letter(j + 1) for c, j in zip(frame.columns, at)}
         odd, odd_total = {}, 0
         for j, c in enumerate(frame.columns):  # labels in number columns: empty in Claude's sums
             idx = layout.stray_text(frame[c]) or []
@@ -1147,6 +1150,7 @@ def consent_page(ws, ds, token, sugg, n=PREVIEW_ROWS, editing=False, drop_url=No
         sheets.append({'name': sheet, 'columns': [str(c) for c in frame.columns], 'total': len(frame),
                        'rows': [[jsonable(v) for v in r] for r in frame.head(n).itertuples(index=False)],
                        'rowNums': nums[:n], 'odd': odd, 'oddTotal': odd_total,
+                       'letters': [letters[str(c)] for c in frame.columns],
                        'blockRows': {i: b['id'] for b in blocks for i in b['index'] if i < n},
                        'why': d['why'].get(sheet, {})})
         for b in blocks:  # our guess: rows below the table that look like a table of their own
@@ -1155,6 +1159,7 @@ def consent_page(ws, ds, token, sugg, n=PREVIEW_ROWS, editing=False, drop_url=No
                            'columns': [str(c) for c in part.columns], 'total': len(part),
                            'rows': [[jsonable(v) for v in r] for r in part.head(n).itertuples(index=False)],
                            'rowNums': b['rows'][:n], 'odd': {}, 'oddTotal': 0, 'blockRows': {},
+                           'letters': [letters[str(c)] for c in part.columns],
                            'why': d['why'].get(sheet, {})})
     saved = (meta.get('consent') or {}) if editing and ws.approved(ds) else None
     if saved is not None:
