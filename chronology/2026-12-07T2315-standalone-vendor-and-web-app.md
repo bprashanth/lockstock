@@ -12,7 +12,7 @@ and building a dark-mode browser Web UI at `https://silo.idli.cc/lockstock/app`.
 - Hardened `.gitignore` in `lockstock` to block secrets, keys, per-user configs (`io-*.json`), live logs (`*.jsonl`,
   `*.log`, `*.out`), DuckDB/SQLite files, `.prompts/`, `bench/out/`, and real spreadsheets (keeping only the synthetic
   fixture `!tests/fixtures/household_survey.xlsx`). Documented all on-disk runtime state and log paths in `README.md`.
-- Removed real-workbook screenshot `docs/shots/145-sanvi-question-58s.png`, scrubbed debug names and all
+- Removed real-workbook screenshot `docs/shots/145-*.png`, scrubbed debug names and all
   `Co-Authored-By` / `Claude-Session` trailers across history in both `lockstock` (52 commits) and `../io` (34 commits),
   and pushed `lockstock` (`origin/main`) and `../io` (`origin/acumen_v0`).
 - Vendored the 11 shared privacy modules (`ccproxy.py`, `privacy.py`, `filekit.py`, `maskcopy.py`, `wirelog.py`, and
