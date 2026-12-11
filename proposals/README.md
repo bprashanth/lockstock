@@ -22,6 +22,7 @@ Running stateful, lossy, fuzzy string substitution over all three planes on ever
 | 02 | [02-two-tier-vault-and-fuzzy-bounds.md](02-two-tier-vault-and-fuzzy-bounds.md) | `io` | Cell-local vs. global free-text vault tiers, bounded single-word typo fuzzy matching, compiled cached matchers per vault revision (87 s → <0.5 s) |
 | 03 | [03-immutable-history-ledger.md](03-immutable-history-ledger.md) | `io` + `lockstock` | Exact round-trip ledger for model-emitted blocks & IO-certified tool results (eliminates history drift, gaslighting, and cold re-masking) |
 | 04 | [04-progressive-schema-and-loop-guards.md](04-progressive-schema-and-loop-guards.md) | `lockstock` | Stop `io_files` calling `describe()` (-89 s), compact two-level `io_read`, cached `describe()`, schema-aware SQL errors + 3-strike loop breaker, timing logs & `UsageTap.closed` fix |
+| 05 | [05-strict-per-chat-file-boundary.md](05-strict-per-chat-file-boundary.md) | `lockstock` | Hard server-enforced per-chat dataset pinning keyed by Claude Desktop `metadata.user_id.session_id` and `/app` `chat_id`; ties `io_files`/`io_read`/`io_execute` and `active_scope` strictly to the active chat's files, plus pre-model upload intercept |
 
 ## Confirmed 42.5-Minute Attribution (tester, 2026-12-02)
 

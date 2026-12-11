@@ -6,6 +6,7 @@ ask questions about their spreadsheets and get dashboards; the AI model sees cod
 - **Why and what we learnt:** [narrative/2026-12-01-stock-desktop-opening.md](narrative/2026-12-01-stock-desktop-opening.md)
 - **Full findings, with screenshots:** [docs/report.md](docs/report.md)
 - **Installing at an event (the authority):** [docs/events.md](docs/events.md)
+- **Deployment, external dependencies & Cloudflare rules:** [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
 - **Design notes (DuckDB, tables, agent or not):** [docs/design.md](docs/design.md)
 - **What IO can and can't hide (limitations):** [docs/LIMITATIONS.md](docs/LIMITATIONS.md)
 - **What happened when:** [chronology/](chronology/)

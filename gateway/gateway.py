@@ -20,7 +20,7 @@ import secrets
 import sys
 import threading
 import time
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
 IO_DESKTOP = Path(os.environ['IO_DESKTOP']).resolve() if os.environ.get('IO_DESKTOP') else ROOT
@@ -50,7 +50,12 @@ CF_ACCESS = Path(os.environ.get('LOCKSTOCK_CF_ACCESS', '~/.config/idlisseus/lock
 #   and shown as a local file; the person opened the file, which can't load its data. Results go out as IO links.
 WITHHELD_TOOLS = {'mcp__cowork__screenshot_artifact', 'mcp__cowork__screenshot_file_preview',
                   'Write', 'Edit', 'NotebookEdit', 'mcp__cowork__present_files',
-                  'mcp__cowork__create_artifact', 'mcp__cowork__update_artifact'}
+                  'mcp__cowork__create_artifact', 'mcp__cowork__update_artifact',
+                  'WebFetch', 'WebSearch', 'mcp__workspace__web_fetch'}
+
+
+def _tool_withheld(name):
+    return name in WITHHELD_TOOLS or str(name or '').startswith('mcp__cowork__')
 
 
 UPLOAD_NOTE = ('[Withheld by IO privacy: attached spreadsheets are opened only through IO, which asks the person what to '
@@ -149,6 +154,114 @@ def find_attachments(messages):
     for i, m in enumerate(messages):
         walk(m.get('content'), i)
     return out
+
+
+SHEET_MENTION = re.compile(
+    r'(?:<file_path>[^<\n]{0,500}?([^</\\\n]{1,120}\.(?:xlsx|xlsm|xls|csv))</file_path>'
+    r'|[\'"`]([^\'""`\n/\\]{1,100}\.(?:xlsx|xlsm|xls|csv))[\'"`]'
+    r'|(?:^|[\s/\\(<\[])([A-Za-z0-9][A-Za-z0-9._()-]{0,90}\.(?:xlsx|xlsm|xls|csv))(?![A-Za-z0-9_]))',
+    re.I,
+)
+
+RAW_URL_RE = re.compile(r'https?://[^\s<>"\')\]*]+', re.I)
+FAKE_IO_HOST_RE = re.compile(
+    r'^https?://io\.[a-z0-9.-]+/(?:add|drop|upload|share|consent|file|files|m|x)(?:/|\?|$)', re.I
+)
+
+
+def make_url_sanitizer(public_url, drop_code):
+    """Catch fabricated IO/upload URLs in raw model text BEFORE LINK_### restoration.
+    Legitimate external links (Wikipedia, gov sites, docs, etc.) never match and pass through untouched."""
+    own = urlsplit(public_url or '')
+    own_host = (own.netloc or '').lower()
+    own_path = (own.path or '').rstrip('/').lower()
+
+    def _replace(m):
+        url = m.group(0)
+        trail = ''
+        while url and url[-1] in '.,;:!?':
+            trail = url[-1] + trail
+            url = url[:-1]
+        parts = urlsplit(url)
+        host = (parts.netloc or '').lower()
+        path = (parts.path or '').lower()
+        # 1. Any raw IO action URL on our own gateway host before LINK_### expansion is guaranteed fabricated.
+        if own_host and host == own_host and (not own_path or path.startswith(own_path + '/') or path == own_path):
+            rel = path[len(own_path):] if own_path and path.startswith(own_path) else path
+            if rel.startswith(('/drop', '/add', '/upload', '/share')):
+                return (drop_code or '[use io_add_file for a valid upload link]') + trail
+            if rel.startswith(('/m/', '/x/', '/consent/')):
+                return '[link unavailable - ask IO to publish or share again]' + trail
+            return m.group(0)
+        # 2. Hallucinated IO upload domains like https://io.stats.com/add/9f3a2c.
+        if FAKE_IO_HOST_RE.match(url):
+            return (drop_code or '[use io_add_file for a valid upload link]') + trail
+        return m.group(0)
+
+    def sanitize(text):
+        if 'http://' not in text and 'https://' not in text and 'HTTP://' not in text and 'HTTPS://' not in text:
+            return text
+        return RAW_URL_RE.sub(_replace, text)
+
+    return sanitize
+
+
+def extract_session_id(obj):
+    """Extract per-chat session_id from Anthropic metadata.user_id JSON (sent by Claude Desktop and /app)."""
+    meta = obj.get('metadata') if isinstance(obj, dict) else None
+    if not isinstance(meta, dict):
+        return None
+    raw = meta.get('user_id')
+    if not isinstance(raw, str) or not raw:
+        return None
+    sid = None
+    if raw.startswith('{'):
+        try:
+            sid = json.loads(raw).get('session_id')
+        except (ValueError, AttributeError):
+            return None
+    return sid if ioservice.Workspace.valid_session_id(sid) else None
+
+
+def screen_unuploaded_sheet(messages, ws, user, sid, public_url, is_webapp=False):
+    """Hard pre-model intercept: if the newest user turn names an .xlsx/.xlsm/.csv that is not pinned to this chat,
+    short-circuit with the /drop link before calling the model so it cannot guess and read an old workbook."""
+    if not sid:
+        return None
+    turns = [i for i, m in enumerate(messages) if m.get('role') in ('user', 'assistant')]
+    if not turns or messages[turns[-1]].get('role') != 'user':
+        return None
+    last_msg = messages[turns[-1]]
+    if any(b.get('type') == 'tool_result' for b in _blocks(last_msg)):
+        return None
+    user_text = _text_of(last_msg)
+    if not user_text or user_text.lower() in ('done', 'yes', 'no', 'ok'):
+        return None
+    if user_text.startswith('You are coming up with a succinct title'):
+        return None
+    mentioned = []
+    for m in SHEET_MENTION.finditer(user_text):
+        fname = (m.group(1) or m.group(2) or m.group(3) or '').strip().rsplit('/', 1)[-1].rsplit('\\', 1)[-1]
+        if fname and fname.lower() not in (x.lower() for x in mentioned):
+            mentioned.append(fname)
+    if not mentioned:
+        return None
+    pinned_names = set()
+    for ds in (ws.pinned_datasets(sid) or []):
+        try:
+            pinned_names.add(ws.meta(ds)['file'].lower())
+        except (KeyError, OSError, ValueError):
+            continue
+    missing = [f for f in mentioned if f.lower() not in pinned_names]
+    if not missing:
+        return None
+    names = ', '.join(missing[:3])
+    if is_webapp:
+        return (f"This chat does not have **{names}** attached yet. Drop it here or click **Use in chat** on its "
+                f"card in the sidebar, then ask again.")
+    drop_url = f"{public_url}/drop/{user}?t={ws.drop_token()}&s={sid}"
+    return (f"This chat does not have **{names}** attached yet. Add or select it in IO first:\n\n{drop_url}\n\n"
+            f"Say **done** here once you have shared or selected it.")
 
 
 def screen_attachments(messages, state_file, may_warn):
@@ -341,7 +454,7 @@ MODELS = json.loads(os.environ.get('LOCKSTOCK_MODELS', 'null') or 'null') or [
     {'id': 'anthropic/claude-haiku-5.5', 'display_name': 'Claude Haiku 5.5'},
     {'id': 'deepseek/deepseek-v4.1-flash', 'display_name': 'DeepSeek V4.1 Flash (open weights)'},
 ]
-ALLOWED_MODELS = {m['id'] for m in MODELS}
+ALLOWED_MODELS = {m['id'] for m in MODELS} | {'mistralai/ministral-3b-2512'}
 # Which upstream model actually answers each name Desktop asks for. Desktop only lists Claude names, so an
 # open-weights model (or another provider's) is served under one of them, e.g. {"anthropic/claude-haiku-5.5":
 # "deepseek/deepseek-v4.1-flash"}.
@@ -441,7 +554,8 @@ class Usage:
 
 
 PRICES = {'anthropic/claude-sonnet-5.5': (2.0, 10.0), 'anthropic/claude-haiku-5.5': (0.1, 0.5),
-          'deepseek/deepseek-v4.1-flash': (0.05, 0.57)}  # USD per million tokens, OpenRouter list prices 2026-11-30
+          'deepseek/deepseek-v4.1-flash': (0.05, 0.57),
+          'mistralai/ministral-3b-2512': (0.10, 0.10)}  # USD per million tokens, OpenRouter list prices
 
 
 # Added to the answer when it rests on a query over hidden names or places (owner, 2026-12-04).
@@ -601,11 +715,16 @@ class Gateway:
         self.raw_log = raw_log
         self.public_url, self.base_path = PUBLIC_URL, BASE_PATH
         self.data_dir = DATA
+        self.config_dir = CONFIG
         self.models = MODELS
+        self.upstream = UPSTREAM
         self.proxies = {}
         self.workspaces = {}
         self.lock = threading.Lock()
         self.upstream_key = json.loads(UPSTREAM_KEY_FILE.read_text())['api_key']
+
+    def make_event_config(self, key, mcp):
+        return event_config(key, mcp)
 
     def workspace(self, user):
         if not re.fullmatch(r'[a-z0-9_-]{1,40}', user or ''):
@@ -639,6 +758,9 @@ class Gateway:
         h.send_response(status)
         h.send_header('Content-Type', 'application/json')
         h.send_header('Content-Length', str(len(data)))
+        if status >= 400 and h.command in ('POST', 'PUT', 'PATCH', 'DELETE'):
+            h.send_header('Connection', 'close')
+            h.close_connection = True
         h.end_headers()
         h.wfile.write(data)
 
@@ -658,6 +780,10 @@ class Gateway:
             (DATA / who['user'] / 'workspace').mkdir(parents=True, exist_ok=True, mode=0o700)
             mcp_meta = hosted_mcp.handle(self, h, who['user'], PUBLIC_URL) or {}
             return self.log(who['user'], {**entry, 'path': '/mcp', 'status': 'mcp', 'duration_ms': ms(), **mcp_meta})
+        if path == '/app/join' or path.startswith('/app/join/'):
+            handled, join_user, join_status = webapp.handle_join(self, h, path)
+            if handled:
+                return self.log(join_user, {**entry, 'path': path, 'status': join_status, 'duration_ms': ms()})
         if path == '/app' or path.startswith('/app/'):
             handled, app_user, app_status = webapp.handle(self, h, path)
             if handled:
@@ -707,11 +833,24 @@ class Gateway:
             obj['model'] = MODELS[0]['id']
         obj['model'] = ROUTES.get(obj['model'], obj['model'])
         entry['model'] = obj['model']
+        sid = extract_session_id(obj) if path == '/v1/messages' else None
+        if sid:
+            (DATA / user / 'workspace').mkdir(parents=True, exist_ok=True, mode=0o700)
+            ws_sess = self.workspace(user)
+            ws_sess.select_session(sid)
+            entry['session_id'] = sid[:16]
         if path in ('/v1/messages', '/v1/messages/count_tokens') and who.get('mode', 'protect') == 'protect':
             if path == '/v1/messages':
                 add_note(obj)
             if isinstance(obj.get('tools'), list):
-                obj['tools'] = [t for t in obj['tools'] if t.get('name') not in WITHHELD_TOOLS]
+                obj['tools'] = [t for t in obj['tools'] if not _tool_withheld(t.get('name'))]
+            if sid:
+                sheet_warn = screen_unuploaded_sheet(obj.get('messages', []), ws_sess, user, sid, PUBLIC_URL,
+                                                     is_webapp=(h.headers.get('User-Agent') == 'IO-WebApp/1.0'))
+                if sheet_warn:
+                    entry.update(status='sheet_not_attached', duration_ms=ms())
+                    self.log(user, entry)
+                    return warning_reply(h, obj, entry['model_asked'] or MODELS[0]['id'], sheet_warn)
             warning = screen_attachments(obj.get('messages', []), DATA / user / 'workspace' / 'attachments.json',
                                          may_warn=path == '/v1/messages')
             if warning:
@@ -761,8 +900,17 @@ class Gateway:
         proxy = self.proxy(user) if who.get('mode', 'protect') == 'protect' else None
         if proxy is None:
             raise NotImplementedError('pass-through mode')
+        sanitize_fn = None
+        if path == '/v1/messages':
+            try:
+                ws_u = self.workspace(user)
+                s_qs = f'&s={quote(sid)}' if sid else ''
+                drop_code = ws_u.link_code(f'{PUBLIC_URL}/drop/{user}?t={ws_u.drop_token()}{s_qs}')
+                sanitize_fn = make_url_sanitizer(PUBLIC_URL, drop_code)
+            except Exception:
+                sanitize_fn = make_url_sanitizer(PUBLIC_URL, None)
         try:
-            proxy.handle(h)
+            proxy.handle(h, sanitize_text=sanitize_fn)
         finally:
             if used:
                 h.wfile.finish()

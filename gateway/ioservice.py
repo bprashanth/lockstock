@@ -218,8 +218,158 @@ class Workspace:
                 files.add(self.file_key(other))
         return sorted(files)
 
+    # ---------- per-chat dataset pinning ----------
+    @staticmethod
+    def valid_session_id(sid):
+        return bool(isinstance(sid, str) and re.fullmatch(r'[A-Za-z0-9_-]{2,80}', sid))
+
+    def _pins_path(self):
+        return self.root / 'chat_pins.json'
+
+    def _load_pins(self):
+        try:
+            obj = json.loads(self._pins_path().read_text())
+            if isinstance(obj, dict) and isinstance(obj.get('sessions'), dict):
+                return {'active_session': obj.get('active_session'), 'sessions': dict(obj['sessions'])}
+        except (OSError, ValueError):
+            pass
+        return {'active_session': None, 'sessions': {}}
+
+    def _save_pins(self, data):
+        privacy._write(self._pins_path(), data)
+
+    def _sync_scope_for_datasets(self, ds_list):
+        keys = []
+        for ds in ds_list:
+            try:
+                if self.approved(ds):
+                    self._sync_tiers(ds)
+                    keys.append(self.file_key(ds))
+            except (KeyError, OSError, ValueError):
+                continue
+        privacy.set_scope(self.root, sorted(set(keys)))
+
+    def active_session(self):
+        return self._load_pins().get('active_session')
+
+    def select_session(self, sid):
+        """Switch active chat session (Claude Desktop session_id or /app chat_id) and sync active_scope strictly."""
+        if not self.valid_session_id(sid):
+            return []
+        with self.lock:
+            data = self._load_pins()
+            data['active_session'] = sid
+            if sid not in data['sessions'] or not isinstance(data['sessions'][sid], list):
+                data['sessions'][sid] = []
+            # Keep only still-existing datasets; prune very old session history (>200 sessions)
+            existing = set(self.datasets())
+            cur = [d for d in data['sessions'][sid] if d in existing]
+            data['sessions'][sid] = cur
+            if len(data['sessions']) > 200:
+                for k in list(data['sessions'].keys())[:-200]:
+                    if k != sid:
+                        data['sessions'].pop(k, None)
+            self._save_pins(data)
+            self._sync_scope_for_datasets(cur)
+            return list(cur)
+
+    def pinned_datasets(self, sid=None):
+        """Return list of dataset IDs pinned to `sid` (or active_session), or None when in legacy unscoped mode."""
+        data = self._load_pins()
+        s = sid if self.valid_session_id(sid) else data.get('active_session')
+        if not s:
+            return None
+        existing = set(self.datasets())
+        return [d for d in (data['sessions'].get(s) or []) if d in existing]
+
+    def pin_dataset(self, ds, sid=None, include_collection=True):
+        """Pin `ds` (and approved siblings in its upload collection) to `sid` (or active_session)."""
+        with self.lock:
+            data = self._load_pins()
+            s = sid if self.valid_session_id(sid) else data.get('active_session')
+            if not s:
+                return None
+            to_add = [ds]
+            if include_collection:
+                try:
+                    cid = self.meta(ds).get('collection') or ds
+                    for other in self.datasets():
+                        if other == ds:
+                            continue
+                        try:
+                            m = self.meta(other)
+                            if self.approved(other) and (m.get('collection') or other) == cid:
+                                to_add.append(other)
+                        except (KeyError, OSError, ValueError):
+                            continue
+                except (KeyError, OSError, ValueError):
+                    pass
+            existing = set(self.datasets())
+            cur = [d for d in (data['sessions'].get(s) or []) if d in existing]
+            for d in to_add:
+                if d in existing and d not in cur:
+                    cur.insert(0, d)
+            data['sessions'][s] = cur
+            self._save_pins(data)
+            if data.get('active_session') == s:
+                self._sync_scope_for_datasets(cur)
+            return list(cur)
+
+    def unpin_dataset(self, ds, sid=None):
+        """Remove `ds` from `sid` (or active_session) without deleting the stored dataset."""
+        with self.lock:
+            data = self._load_pins()
+            s = sid if self.valid_session_id(sid) else data.get('active_session')
+            if not s:
+                return None
+            cur = [d for d in (data['sessions'].get(s) or []) if d != ds]
+            data['sessions'][s] = cur
+            self._save_pins(data)
+            if data.get('active_session') == s:
+                self._sync_scope_for_datasets(cur)
+            return list(cur)
+
+    def archive_dataset(self, ds, archived=True):
+        """Hide a stale dataset from the /drop and /app shelf without breaking existing published minis."""
+        meta = self.meta(ds)
+        meta['archived'] = bool(archived)
+        self.save_meta(ds, meta)
+        if archived:
+            with self.lock:
+                data = self._load_pins()
+                changed = False
+                for s, lst in data['sessions'].items():
+                    if ds in lst:
+                        data['sessions'][s] = [d for d in lst if d != ds]
+                        changed = True
+                if changed:
+                    self._save_pins(data)
+                    act = data.get('active_session')
+                    if act:
+                        self._sync_scope_for_datasets(data['sessions'].get(act) or [])
+
+    def resolve_pinned_dataset(self, ds, sid=None):
+        """Enforce hard per-chat dataset boundary when a session is active.
+        If exactly 1 dataset is pinned and a weak model passes a filename/wrong non-ID string, resolve safely to it;
+        if the model passes a different real dataset ID or 0 datasets are pinned, hard-reject with PermissionError."""
+        pinned = self.pinned_datasets(sid)
+        if pinned is None:
+            return ds
+        if ds in pinned:
+            return ds
+        if not pinned:
+            raise PermissionError('No file is attached to this chat yet. Call io_add_file first.')
+        all_ds = set(self.datasets())
+        if ds in all_ds:
+            raise PermissionError('That dataset belongs to another chat and is not attached to this chat.')
+        if len(pinned) == 1:
+            return pinned[0]
+        raise PermissionError('Dataset is not attached to this chat. Call io_files to see attached datasets.')
+
     def activate_scope(self, ds, merge=False):
         """Set or extend the workspace's active_scope.json so only active collection files are hunted globally."""
+        if self.active_session() is not None:
+            return
         self._sync_tiers(ds)
         target = set(self.collection_files(ds))
         if merge:
@@ -239,8 +389,10 @@ class Workspace:
         except (KeyError, OSError, ValueError):
             pass
 
-    def collections(self, user, base_path=''):
-        """Already-tokenized (approved) collections, newest first, for the drop page cards."""
+    def collections(self, user, base_path='', sid=None):
+        """Already-tokenized (approved, non-archived) collections, newest first, for the drop page & /app cards."""
+        pinned = set(self.pinned_datasets(sid) or [])
+        s_qs = f'&s={quote(sid)}' if self.valid_session_id(sid) else ''
         groups = {}
         order = []
         for ds in self.datasets():
@@ -248,7 +400,7 @@ class Workspace:
                 m = self.meta(ds)
             except (KeyError, OSError, ValueError):
                 continue
-            if not self.approved(ds):
+            if not self.approved(ds) or m.get('archived'):
                 continue
             cid = m.get('collection') or ds
             if cid not in groups:
@@ -260,9 +412,10 @@ class Workspace:
                 'file': m['file'],
                 'hidden': len(c.get('hidden') or []),
                 'at': c.get('at', ''),
-                'url': f"{base_path}/consent/{user}/{ds}?t={m['token']}&edit=1",
+                'pinned': ds in pinned,
+                'url': f"{base_path}/consent/{user}/{ds}?t={m['token']}&edit=1{s_qs}",
             })
-        return [{'id': cid, 'files': groups[cid]} for cid in order]
+        return [{'id': cid, 'files': groups[cid], 'pinned': any(f['pinned'] for f in groups[cid])} for cid in order]
 
     def readable(self, ds):
         """Whether the file opens as at least one table. One that doesn't is removed again (unless approved before),
@@ -813,6 +966,8 @@ class Workspace:
             timer.start()
             try:
                 cur = con.execute(sql)
+                if not cur.description:
+                    raise ValueError('Only SELECT queries that return rows are allowed')
                 cols = [d[0] for d in cur.description]
                 rows = cur.fetchmany(limit + 1)
             finally:
@@ -855,6 +1010,22 @@ class Workspace:
             for ds in datasets:
                 if not self.approved(ds):
                     raise PermissionError(f'Dataset {ds} has not been approved')
+            # Reject broken dashboards that fetch non-existent ./data/<invented>.json paths.
+            ds_set = set(datasets)
+            if './data/' in page:
+                if not ds_set:
+                    raise ValueError(
+                        'HTML references ./data/ but datasets=[] is empty. Embed computed JSON directly inline in '
+                        '<script>, or pass datasets=[<dataset_id>] and fetch ONLY ./data/<dataset_id>.json.'
+                    )
+                refs = re.findall(r'\./data/([A-Za-z0-9_.-]+)\.json', page)
+                bad_refs = [m for m in refs if m not in ds_set]
+                if bad_refs or not any(r in ds_set for r in refs):
+                    allowed = ', '.join(f'./data/{d}.json' for d in sorted(ds_set))
+                    raise ValueError(
+                        f'HTML fetches invalid ./data/ path. Only {allowed} exists (never invent ./data/summary.json '
+                        'or dynamic filenames), or embed your computed JSON inline in <script> instead of calling fetch().'
+                    )
             v = len(meta['versions']) + 1
             (d / f'v{v}.html').write_text(page)
             meta['versions'].append({'v': v, 'at': now(), 'datasets': list(datasets)})
@@ -1191,8 +1362,9 @@ def consent_page(ws, ds, token, sugg, n=PREVIEW_ROWS, editing=False, drop_url=No
     return PAGE.format(title='Review ' + html.escape(meta['file']), body=body)
 
 
-def drop_page(collections=()):
+def drop_page(collections=(), has_session=False):
     col_data = json.dumps(list(collections), ensure_ascii=False).replace('<', '\\u003c')
+    has_sess_js = 'true' if has_session else 'false'
     body = """<div class=card><h1>Add spreadsheets for Claude</h1>
 <p class=dim>Excel (.xlsx) or CSV, up to 50 MB each.</p>
 <label id=zone><b>Drop files or a folder here</b><br><span class=dim>or click to choose files</span>
@@ -1213,16 +1385,19 @@ def drop_page(collections=()):
 #cols{margin-top:34px;padding-top:20px;border-top:1px solid var(--line)}
 #cols h2{font-size:13px;font-weight:600;color:var(--dim);text-transform:uppercase;letter-spacing:.05em;margin:0 0 18px}
 .cgrid{display:flex;flex-wrap:wrap;gap:22px;padding-top:10px}
-.cwrap{position:relative;width:132px;height:132px}
+.cwrap{position:relative;width:152px;min-height:146px;display:flex;flex-direction:column}
 .cwrap.multi::before{content:"";position:absolute;inset:0;border-radius:14px;border:1px solid var(--line);background:var(--bg);transform:translate(5px,-5px);z-index:1;pointer-events:none;transition:border-color .15s}
 .cwrap.multi3::after{content:"";position:absolute;inset:0;border-radius:14px;border:1px solid var(--line);background:var(--bg);transform:translate(10px,-10px);z-index:0;pointer-events:none;transition:border-color .15s}
 .cwrap.multi:hover::before,.cwrap.multi.open::before{border-color:rgba(232,178,106,.6)}
 .cwrap.multi3:hover::after,.cwrap.multi3.open::after{border-color:rgba(232,178,106,.32)}
-.ccard{position:relative;z-index:2;width:100%;height:100%;padding:12px;border-radius:14px;background:var(--panel);border:1px solid var(--line);display:flex;flex-direction:column;justify-content:space-between;text-align:left;color:var(--ink);text-decoration:none;cursor:pointer;transition:border-color .15s}
+.ccard{position:relative;z-index:2;width:100%;flex:1;padding:12px;border-radius:14px;background:var(--panel);border:1px solid var(--line);display:flex;flex-direction:column;justify-content:space-between;gap:6px;text-align:left;color:var(--ink);text-decoration:none;cursor:pointer;transition:border-color .15s}
 .cwrap:hover .ccard,.cwrap.open .ccard{border-color:var(--hi)}
 .cbadge{display:inline-block;align-self:flex-start;font-size:11px;font-weight:600;color:var(--hi);background:var(--hibg);padding:2px 7px;border-radius:6px}
+.cbadge.in{color:var(--grn);background:rgba(127,191,127,.14)}
 .cname{font-size:13px;font-weight:500;line-height:1.3;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;word-break:break-word}
 .cmeta{font-size:11.5px;color:var(--dim)}
+.cuse{position:relative;z-index:2;margin-top:6px;width:100%;padding:5px 8px;font-size:12px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--ink);cursor:pointer}
+.cuse:hover{border-color:var(--hi);color:var(--hi)}
 .cdrawer{margin-bottom:18px;padding:12px 14px;border-radius:12px;background:var(--panel);border:1px solid var(--hi)}
 .cdrawer-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;font-size:12.5px;color:var(--dim)}
 .cdrawer ul{list-style:none;margin:0;padding:0}
@@ -1236,10 +1411,22 @@ const $=id=>document.getElementById(id);
 const esc=t=>String(t??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const zone=$('zone'), msg=$('msg'), fill=$('fill');
 const SHEET=/\\.(xlsx|xlsm|csv)$/i, MAX=50*1024*1024, ASK_ABOVE=5, LIMIT=100;
+const HAS_SESS=""" + has_sess_js + """;
 let busy=false, openCol=null;
 const COLS=JSON.parse($('cols-data').textContent||'[]');
 sessionStorage.removeItem('ioQueue'); sessionStorage.removeItem('ioPos');
 window.addEventListener('beforeunload', e=>{ if(busy){ e.preventDefault(); e.returnValue=''; } });
+async function pinDataset(ds, action){
+  const r=await fetch(location.href,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action,dataset:ds})});
+  const j=await r.json().catch(()=>({}));
+  if(!r.ok){ msg.textContent=j.error||'Could not update chat files'; return }
+  msg.textContent=action==='pin' ? 'Added to this chat. Return to Claude and say "done".' : 'Removed from this chat.';
+  for(const c of COLS){
+    for(const f of c.files){ if((j.pinned||[]).includes(f.dataset)) f.pinned=true; else f.pinned=false; }
+    c.pinned=c.files.some(f=>f.pinned);
+  }
+  renderCollections();
+}
 function renderCollections(){
   if(!COLS.length) return;
   $('cols').style.display='';
@@ -1247,12 +1434,16 @@ function renderCollections(){
   grid.innerHTML=COLS.map((c,i)=>{
     const n=c.files.length, first=c.files[0];
     const ext=(first.file.split('.').pop()||'XLSX').toUpperCase().slice(0,4);
-    const badge=n>1 ? `${n} files` : ext;
-    const meta=n>1 ? `+ ${n-1} more` : `${first.hidden} hidden`;
+    const badge=c.pinned ? 'In this chat' : (n>1 ? `${n} files` : ext);
+    const bcls=c.pinned ? 'cbadge in' : 'cbadge';
+    const dt=(first.at||'').slice(5,10);
+    const meta=(n>1 ? `+ ${n-1} more` : `${first.hidden} hidden`) + (dt ? ' - '+dt : '');
     const wcls='cwrap'+(n>1?' multi':'')+(n>2?' multi3':'')+(openCol===i?' open':'');
-    if(n===1) return `<div class="${wcls}"><a class="ccard" href="${esc(first.url)}" title="Update privacy choices for ${esc(first.file)}"><span class=cbadge>${esc(badge)}</span><span class=cname>${esc(first.file)}</span><span class=cmeta>${esc(meta)}</span></a></div>`;
-    return `<div class="${wcls}"><button type=button class="ccard" data-ci="${i}" title="View ${n} files in this collection"><span class=cbadge>${esc(badge)}</span><span class=cname>${esc(first.file)}</span><span class=cmeta>${esc(meta)}</span></button></div>`;
+    const pinBtn=HAS_SESS ? `<button type=button class=cuse data-pin="${esc(first.dataset)}" data-act="${c.pinned?'unpin':'pin'}">${c.pinned?'Remove from chat':'Use in this chat'}</button>` : '';
+    if(n===1) return `<div class="${wcls}"><a class="ccard" href="${esc(first.url)}" title="Update privacy choices for ${esc(first.file)}"><span class="${bcls}">${esc(badge)}</span><span class=cname>${esc(first.file)}</span><span class=cmeta>${esc(meta)}</span></a>${pinBtn}</div>`;
+    return `<div class="${wcls}"><button type=button class="ccard" data-ci="${i}" title="View ${n} files in this collection"><span class="${bcls}">${esc(badge)}</span><span class=cname>${esc(first.file)}</span><span class=cmeta>${esc(meta)}</span></button>${pinBtn}</div>`;
   }).join('');
+  grid.querySelectorAll('button[data-pin]').forEach(b=>b.onclick=()=>pinDataset(b.dataset.pin, b.dataset.act));
   grid.querySelectorAll('button[data-ci]').forEach(b=>b.onclick=()=>{
     const ci=+b.dataset.ci;
     openCol = openCol===ci ? null : ci;
@@ -1402,7 +1593,11 @@ def handle_public(gw, h, path):
                 return send_html(h, 403, done_page('This link is not valid.'))
             editing = (qs.get('edit') or [''])[0] == '1'
             embed = (qs.get('embed') or [''])[0] == '1'
-            drop_url = f"{gw.base_path}/drop/{parts[1]}?t={ws.drop_token()}"
+            sid = (qs.get('s') or [''])[0] or None
+            if sid and not ws.valid_session_id(sid):
+                sid = None
+            s_qs = f'&s={quote(sid)}' if sid else ''
+            drop_url = f"{gw.base_path}/drop/{parts[1]}?t={ws.drop_token()}{s_qs}"
             if h.command == 'POST':
                 n = int(h.headers.get('Content-Length', '0') or 0)
                 if n > 1_000_000:
@@ -1428,20 +1623,47 @@ def handle_public(gw, h, path):
                         if c in cols and m in ('donut', 'synthetic'):
                             gmodes[c] = m
                 ws.approve(parts[2], cols, geo_modes=gmodes, split=form.get('split', []))
+                ws.pin_dataset(parts[2], sid=sid)
                 if editing:
                     return send_html(h, 200, done_page('Choices updated.', sub='Return to Claude.',
                                                        queue=True, back_url=drop_url, embed=embed))
                 return send_html(h, 200, done_page('Shared with codes.', sub='Return to Claude and say "done".',
                                                    queue=True, back_url=drop_url, embed=embed))
             if ws.approved(parts[2]) and not editing:
-                return send_html(h, 200, done_page('Already approved.', queue=True, back_url=drop_url, embed=embed))
+                ws.pin_dataset(parts[2], sid=sid)
+                return send_html(h, 200, done_page('Already approved.', sub='Added to this chat. Return to Claude and say "done".',
+                                                   queue=True, back_url=drop_url, embed=embed))
             return send_html(h, 200, consent_page(ws, parts[2], t, ws.suggestions(parts[2]),
                                                   editing=editing, drop_url=drop_url, embed=embed))
         if parts[0] == 'drop' and len(parts) == 2:  # /drop/<user>?t=...: the person adds a file in their browser
             ws = gw.workspace(parts[1])
             if not secrets.compare_digest(t, ws.drop_token()):
                 return send_html(h, 403, done_page('This link is not valid.'))
+            sid = (qs.get('s') or [''])[0] or None
+            if sid and not ws.valid_session_id(sid):
+                sid = None
+            eff_sid = sid or ws.active_session()
+            s_qs = f'&s={quote(sid)}' if sid else ''
             if h.command == 'POST':
+                if not h.headers.get('X-IO-Filename') and h.headers.get('Content-Type', '').startswith('application/json'):
+                    n = int(h.headers.get('Content-Length', '0') or 0)
+                    if n > 100_000:
+                        return send_json(h, 413, {'error': 'Too large'})
+                    body = json.loads((h.rfile.read(n) if n else b'{}').decode())
+                    act = body.get('action')
+                    ds = str(body.get('dataset') or '')
+                    if act == 'pin':
+                        if not ws.approved(ds):
+                            return send_json(h, 400, {'error': 'Dataset is not approved yet'})
+                        pinned = ws.pin_dataset(ds, sid=eff_sid) or []
+                        return send_json(h, 200, {'ok': True, 'pinned': pinned})
+                    if act == 'unpin':
+                        pinned = ws.unpin_dataset(ds, sid=eff_sid) or []
+                        return send_json(h, 200, {'ok': True, 'pinned': pinned})
+                    if act == 'archive':
+                        ws.archive_dataset(ds, True)
+                        return send_json(h, 200, {'ok': True})
+                    return send_json(h, 400, {'error': 'Unknown action'})
                 n = int(h.headers.get('Content-Length', '0') or 0)
                 if not 0 < n <= 50 * 1024 * 1024:
                     return send_json(h, 413, {'error': 'The file is empty or larger than 50 MB.'})
@@ -1454,9 +1676,13 @@ def handle_public(gw, h, path):
                 ds = ws.add(name, h.rfile.read(n), collection=col_id)
                 if not ws.readable(ds):
                     return send_json(h, 422, {'error': "IO couldn't read it as a table"})
-                return send_json(h, 200, {'next': f"{gw.base_path}/consent/{parts[1]}/{ds}?t={ws.meta(ds)['token']}",
-                                          'approved': ws.approved(ds)})
-            return send_html(h, 200, drop_page(ws.collections(parts[1], gw.base_path)))
+                approved = ws.approved(ds)
+                if approved:
+                    ws.pin_dataset(ds, sid=eff_sid)
+                return send_json(h, 200, {'next': f"{gw.base_path}/consent/{parts[1]}/{ds}?t={ws.meta(ds)['token']}{s_qs}",
+                                          'dataset': ds, 'approved': approved})
+            return send_html(h, 200, drop_page(ws.collections(parts[1], gw.base_path, sid=eff_sid),
+                                               has_session=bool(eff_sid)))
         if parts[0] == 'm' and len(parts) >= 3:  # /m/<user>/<slug>/[data/<dataset>.json]?t=...
             ws = gw.workspace(parts[1])
             cookie = re.search(r'(?:^|;\s*)io_mini=([\w-]+)', h.headers.get('Cookie', ''))
@@ -1574,40 +1800,57 @@ def handle_api(gw, h, user, path, base_url):
     return send_json(h, code, obj)
 
 
-def api(gw, user, method, parts, raw, base_url, filename='file.xlsx', tables=None):
+def api(gw, user, method, parts, raw, base_url, filename='file.xlsx', tables=None, session_id=None):
     """The IO calls behind both MCPs (local and hosted). Returns (status, object). Keys starting with _ hold real
     secret links and are for the person's computer only."""
     ws = gw.workspace(user)
+    resolved_ds = None
     try:
         if parts == ['datasets'] and method == 'POST':
             return 200, status(ws, ws.add(filename, raw), user, base_url)
         if parts == ['datasets'] and method == 'GET':
-            return 200, {'datasets': [{k: v for k, v in status(ws, ds, user, base_url, include_schema=False).items()
-                                       if k in ('dataset', 'file', 'approved', 'review_link', '_url')}
-                                      for ds in ws.datasets()]}
+            pinned = ws.pinned_datasets(session_id)
+            ds_ids = [ds for ds in ws.datasets() if pinned is None or ds in pinned]
+            out = {'datasets': [{k: v for k, v in status(ws, ds, user, base_url, include_schema=False).items()
+                                 if k in ('dataset', 'file', 'approved', 'review_link', '_url')}
+                                for ds in ds_ids]}
+            if not ds_ids:
+                eff_sid = session_id if ws.valid_session_id(session_id) else ws.active_session()
+                s_qs = f'&s={quote(eff_sid)}' if eff_sid else ''
+                drop_url = f'{base_url}/drop/{user}?t={ws.drop_token()}{s_qs}'
+                out['upload_link'] = ws.link_code(drop_url)
+                out['_url'] = drop_url
+                out['note'] = ('No files are attached to this chat yet. Give the person upload_link exactly as '
+                               'written (they see the real link) and ask them to say "done" once shared.')
+            return 200, out
         if len(parts) == 2 and parts[0] == 'datasets' and method == 'GET':
-            return 200, status(ws, parts[1], user, base_url, include_schema=True, tables=tables)
+            resolved_ds = ws.resolve_pinned_dataset(parts[1], session_id)
+            return 200, status(ws, resolved_ds, user, base_url, include_schema=True, tables=tables)
         body = json.loads(raw or b'{}')
         if len(parts) == 3 and parts[0] == 'datasets' and parts[2] == 'query':
-            if not ws.approved(parts[1]):
-                return 403, status(ws, parts[1], user, base_url, include_schema=False)
-            return 200, ws.query(parts[1], str(body.get('sql', '')))
+            resolved_ds = ws.resolve_pinned_dataset(parts[1], session_id)
+            if not ws.approved(resolved_ds):
+                return 403, status(ws, resolved_ds, user, base_url, include_schema=False)
+            return 200, ws.query(resolved_ds, str(body.get('sql', '')))
         if parts == ['minis']:
-            slug, v, token = ws.publish(str(body.get('title', 'Mini')), str(body.get('html', '')), body.get('datasets') or [])
+            mini_ds = [ws.resolve_pinned_dataset(str(d), session_id) for d in (body.get('datasets') or [])]
+            slug, v, token = ws.publish(str(body.get('title', 'Mini')), str(body.get('html', '')), mini_ds)
             url = f'{base_url}/m/{user}/{slug}/?t={token}'
             return 200, {'link': ws.link_code(url), '_url': url, 'version': v,
                          'note': 'Give the person the link code exactly as written; they see the real '
                                  'link. Same title next time means a new version at the same link.'}
         if parts == ['exports']:
-            ds = str(body.get('dataset', ''))
-            if not ws.approved(ds):
-                return 403, status(ws, ds, user, base_url, include_schema=False)
-            token, name, nrows = ws.export(ds, str(body.get('sql', '')), str(body.get('title', 'Export')))
+            resolved_ds = ws.resolve_pinned_dataset(str(body.get('dataset', '')), session_id)
+            if not ws.approved(resolved_ds):
+                return 403, status(ws, resolved_ds, user, base_url, include_schema=False)
+            token, name, nrows = ws.export(resolved_ds, str(body.get('sql', '')), str(body.get('title', 'Export')))
             url = f'{base_url}/x/{user}/{token}/{quote(name)}'
             return 200, {'link': ws.link_code(url), '_url': url, 'rows': nrows,
                          'note': 'Give the person the link code exactly as written; they see the real link.'}
         if parts == ['drop']:
-            url = f'{base_url}/drop/{user}?t={ws.drop_token()}'
+            eff_sid = session_id if ws.valid_session_id(session_id) else ws.active_session()
+            s_qs = f'&s={quote(eff_sid)}' if eff_sid else ''
+            url = f'{base_url}/drop/{user}?t={ws.drop_token()}{s_qs}'
             return 200, {'link': ws.link_code(url), '_url': url}
     except PermissionError as e:
         return 403, {'error': str(e)}
@@ -1623,7 +1866,8 @@ def api(gw, user, method, parts, raw, base_url, filename='file.xlsx', tables=Non
         hint = ''
         if len(parts) == 3 and parts[0] == 'datasets' and parts[2] == 'query':
             try:
-                frames, _, _ = ws._cached('frames', parts[1], lambda: ws.model_frames(parts[1]))
+                err_ds = resolved_ds or parts[1]
+                frames, _, _ = ws._cached('frames', err_ds, lambda: ws.model_frames(err_ds))
                 tmap = {table_name(s): [str(c) for c in f.columns] for s, f in frames.items()}
                 if ename == 'CatalogException' or 'does not exist' in raw_msg.lower():
                     tok = TOKEN_RE.search(raw_msg)

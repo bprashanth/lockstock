@@ -53,7 +53,15 @@ class Fake(BaseHTTPRequestHandler):
         for m in obj.get('messages', []):
             if m.get('role') == 'user' and isinstance(m.get('content'), str):
                 first_txt = m['content']
-        if '__WEB_TOOL_TEST__' in first_txt and not obj.get('stream'):
+        if '__WEB_TRUNCATE_TEST__' in first_txt and not obj.get('stream'):
+            out = {'id': 'm_trunc', 'type': 'message', 'role': 'assistant', 'model': obj['model'],
+                   'content': [{'type': 'text', 'text': 'Now publishing the dashboard:'}],
+                   'stop_reason': 'max_tokens', 'usage': {'input_tokens': 10, 'output_tokens': 16384}}
+            return self.reply(200, 'application/json', json.dumps(out).encode())
+        if '__FAKE_IO_URL_TEST__' in first_txt:
+            echo = ('Here is your link: **https://io.stats.com/add/9f3a2c** and '
+                    'see https://en.wikipedia.org/wiki/Drip_irrigation for background.')
+        elif '__WEB_TOOL_TEST__' in first_txt and not obj.get('stream'):
             tool_turns = sum(1 for m in obj.get('messages', [])
                              if m.get('role') == 'user' and isinstance(m.get('content'), list)
                              and any(b.get('type') == 'tool_result' for b in m['content'] if isinstance(b, dict)))
@@ -74,9 +82,10 @@ class Fake(BaseHTTPRequestHandler):
                    'content': [{'type': 'text', 'text': 'Built Village Pulse for NAME_001.'}],
                    'stop_reason': 'end_turn', 'usage': {'input_tokens': 10, 'output_tokens': 5}}
             return self.reply(200, 'application/json', json.dumps(out).encode())
-        last = obj['messages'][-1]['content']
-        last = last if isinstance(last, str) else ' '.join(b.get('text', '') for b in last if isinstance(b, dict))
-        echo = 'You said: ' + last
+        if '__FAKE_IO_URL_TEST__' not in first_txt:
+            last = obj['messages'][-1]['content']
+            last = last if isinstance(last, str) else ' '.join(b.get('text', '') for b in last if isinstance(b, dict))
+            echo = 'You said: ' + last
         if obj.get('stream'):
             events = [{'type': 'message_start', 'message': {'id': 'm', 'type': 'message', 'role': 'assistant',
                                                              'content': [], 'model': obj['model'],
@@ -1303,13 +1312,54 @@ class GatewayTest(unittest.TestCase):
                     events.append((ev, json.loads(data)))
             return events
 
-        # 1. Public login page serves shell with zero user data; API routes reject unauthenticated calls.
-        st, hdrs, raw = self.req('GET', '/app')
+        # 1. Public /app auto-assigns a unique username + cookie per new visitor; /app?login=1 shows login shell;
+        # API routes still reject unauthenticated calls.
+        st, hdrs_l, raw_l = self.req('GET', '/app?login=1')
         self.assertEqual(st, 200)
-        self.assertIn(b'Drop your IO config file to start', raw)
-        self.assertNotIn(b'alice', raw)
+        self.assertIn(b'data-auth="0"', raw_l)
+        self.assertIn(b'Drop io-&lt;name&gt;.json', raw_l)
+        self.assertNotIn(b'alice', raw_l)
+        self.assertEqual(hdrs_l.get('Set-Cookie', ''), '')
         st, _, _ = self.req('GET', '/app/state')
         self.assertEqual(st, 401)
+
+        # Two anonymous visitors to /app get two distinct auto-assigned usernames; returning with cookie keeps the same one.
+        st1, h1, r1 = self.req('GET', '/app', headers={'X-Forwarded-For': '198.51.100.11'})
+        self.assertEqual(st1, 200)
+        self.assertIn(b'data-auth="1"', r1)
+        sc1 = h1.get('Set-Cookie', '')
+        self.assertIn('io_app=', sc1)
+        c1 = sc1.split(';', 1)[0]
+        s1 = json.loads(self.req('GET', '/app/state', headers={'Cookie': c1})[2])
+        u1 = s1['user']
+        self.assertRegex(u1, r'^user-[0-9a-f]{6}$')
+        self.assertTrue(s1['needs_email'])
+
+        # Guest cannot use platform until they submit a valid email.
+        g_hdrs = {'Cookie': c1, 'X-IO-App': '1', 'Content-Type': 'application/json'}
+        self.assertEqual(self.req('POST', '/app/chats', {}, headers=g_hdrs)[0], 403)
+        self.assertEqual(self.req('POST', '/app/email', {'email': 'bad-email'}, headers=g_hdrs)[0], 400)
+        st_em, _, raw_em = self.req('POST', '/app/email', {'email': 'Visitor@NGO.org'}, headers=g_hdrs)
+        self.assertEqual(st_em, 200)
+        self.assertEqual(json.loads(raw_em)['email'], 'visitor@ngo.org')
+        s1_after = json.loads(self.req('GET', '/app/state', headers={'Cookie': c1})[2])
+        self.assertFalse(s1_after['needs_email'])
+        self.assertEqual(self.req('POST', '/app/chats', {}, headers=g_hdrs)[0], 200)
+        pub_emails = json.loads((self.tmp / 'config' / 'public_emails.json').read_text())
+        self.assertEqual(pub_emails[u1]['email'], 'visitor@ngo.org')
+
+        st2, h2, r2 = self.req('GET', '/app', headers={'X-Forwarded-For': '198.51.100.12'})
+        self.assertEqual(st2, 200)
+        c2 = h2.get('Set-Cookie', '').split(';', 1)[0]
+        u2 = json.loads(self.req('GET', '/app/state', headers={'Cookie': c2})[2])['user']
+        self.assertRegex(u2, r'^user-[0-9a-f]{6}$')
+        self.assertNotEqual(u1, u2)
+
+        # Returning with existing cookie reuses u1 without minting a new cookie.
+        st1b, h1b, r1b = self.req('GET', '/app', headers={'Cookie': c1})
+        self.assertEqual(st1b, 200)
+        self.assertIn(b'data-auth="1"', r1b)
+        self.assertEqual(h1b.get('Set-Cookie', ''), '')
 
         # 2. Bad auth fails with 401 and rate-limits after 10 failures from the same IP.
         for _ in range(10):
@@ -1320,7 +1370,7 @@ class GatewayTest(unittest.TestCase):
                             headers={'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.7'})
         self.assertEqual(st, 429)
 
-        # 3. Valid auth sets HttpOnly + SameSite=Strict cookie scoped to /app.
+        # 3. Valid auth sets HttpOnly + SameSite=Lax cookie scoped to /app.
         st, hdrs, raw = self.req('POST', '/app/auth', {'inferenceGatewayApiKey': self.key},
                                  headers={'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.8'})
         self.assertEqual(st, 200)
@@ -1328,7 +1378,7 @@ class GatewayTest(unittest.TestCase):
         sc = hdrs.get('Set-Cookie', '')
         self.assertIn('io_app=', sc)
         self.assertIn('HttpOnly', sc)
-        self.assertIn('SameSite=Strict', sc)
+        self.assertIn('SameSite=Lax', sc)
         self.assertIn('Path=/app', sc)
         cookie = sc.split(';', 1)[0]
 
@@ -1336,15 +1386,20 @@ class GatewayTest(unittest.TestCase):
         st, _, _ = self.req('POST', '/app/chats', {}, headers={'Cookie': cookie, 'Content-Type': 'application/json'})
         self.assertEqual(st, 403)
 
-        # 5. Authenticated /app/state returns workspace info and drop_url.
+        # 5. Create a chat first (matching UI ensureActiveChat), fetch state (drop_url carries &s=<cid>).
         app_hdrs = {'Cookie': cookie, 'X-IO-App': '1', 'Content-Type': 'application/json'}
-        st, _, raw = self.req('GET', '/app/state', headers=app_hdrs)
+        st, _, raw = self.req('POST', '/app/chats', {}, headers=app_hdrs)
+        self.assertEqual(st, 200)
+        cid = json.loads(raw)['chat']['id']
+        st, _, raw = self.req('GET', f'/app/state?chat={cid}', headers=app_hdrs)
         self.assertEqual(st, 200)
         state = json.loads(raw)
         self.assertEqual(state['user'], 'alice')
+        self.assertEqual([m['display_name'] for m in state['models']], ['Small (unmasked)', 'Large (masked)'])
         self.assertTrue(state['drop_url'].startswith('/drop/alice?t='))
+        self.assertIn(f'&s={cid}', state['drop_url'])
 
-        # 6. Upload a spreadsheet via drop_url and approve with embed=1 (verify postMessage script).
+        # 6. Upload a spreadsheet via drop_url and approve with embed=1 (verify postMessage script & auto-pin).
         csv_data = b'Name,Village,Amount\nAsha Kulkarni,Khed,4200\nMeera Kulkarni,Baramati,3800\n'
         st, _, raw = self.req('POST', state['drop_url'], raw=csv_data,
                               headers={'X-IO-Filename': 'web_test.csv'})
@@ -1360,7 +1415,9 @@ class GatewayTest(unittest.TestCase):
 
         # 7. Doubtful surname in /app/chat pauses with event: doubt (upstream NOT called) and offers candidates.
         sent_before = len(SENT)
-        st, _, raw = self.req('POST', '/app/chat', {'message': 'Show records for Kulkarni'}, headers=app_hdrs)
+        st, _, raw = self.req('POST', '/app/chat', {'chat_id': cid, 'model': 'deepseek/deepseek-v4.1-flash',
+                                                    'message': 'Show records for Kulkarni'},
+                              headers=app_hdrs)
         self.assertEqual(st, 200)
         evs = dict(parse_sse(raw))
         self.assertIn('doubt', evs)
@@ -1375,7 +1432,8 @@ class GatewayTest(unittest.TestCase):
                             {'choices': [{'text': 'Kulkarni', 'action': 'alias', 'code': chosen['code']}]},
                             headers=app_hdrs)
         self.assertEqual(st, 200)
-        st, _, raw = self.req('POST', '/app/chat', {'message': 'Show records for Kulkarni', 'skip_doubt': True},
+        st, _, raw = self.req('POST', '/app/chat', {'chat_id': cid, 'model': 'deepseek/deepseek-v4.1-flash',
+                                                    'message': 'Show records for Kulkarni', 'skip_doubt': True},
                               headers=app_hdrs)
         self.assertEqual(st, 200)
         evs = dict(parse_sse(raw))
@@ -1383,11 +1441,12 @@ class GatewayTest(unittest.TestCase):
         self.assertNotIn('Kulkarni', json.dumps(SENT[-1]['body']))
         self.assertIn(chosen['code'], json.dumps(SENT[-1]['body']))
         self.assertIn(chosen['value'], evs['answer']['text'])
-        cid = evs['answer']['chat_id']
+        self.assertEqual(evs['answer']['chat_id'], cid)
 
         # 9. Server-side tool loop (io_files -> io_publish -> answer) emits step + mini artifact and persists chat.
         st, _, raw = self.req('POST', '/app/chat',
-                              {'chat_id': cid, 'message': '__WEB_TOOL_TEST__ build dashboard', 'skip_doubt': True},
+                              {'chat_id': cid, 'model': 'deepseek/deepseek-v4.1-flash',
+                               'message': '__WEB_TOOL_TEST__ build dashboard', 'skip_doubt': True},
                               headers=app_hdrs)
         self.assertEqual(st, 200)
         ev_list = parse_sse(raw)
@@ -1420,6 +1479,400 @@ class GatewayTest(unittest.TestCase):
         st, hdrs, _ = self.req('POST', '/app/logout', {}, headers=app_hdrs)
         self.assertEqual(st, 200)
         self.assertIn('Max-Age=0', hdrs.get('Set-Cookie', ''))
+
+    def test_39_strict_per_chat_file_boundary(self):
+        """Proposal 05: per-chat dataset pinning keyed by Desktop metadata.user_id.session_id and /app chat_id.
+        New chats start empty (0 files, empty active_scope), unpinned datasets are hard-rejected, unuploaded .xlsx/.csv
+        mentions short-circuit before calling upstream, and switching back to an old chat restores its exact files."""
+        cfg_file = self.tmp / 'nina.json'
+        subprocess.run([PY, '-I', str(ROOT / 'gateway' / 'gateway.py'), 'event-config', 'nina', '--out', str(cfg_file)],
+                       env=self.env, check=True, capture_output=True)
+        cfg = json.loads(cfg_file.read_text())
+        key = cfg['inferenceGatewayApiKey']
+        mcp_path = cfg['managedMcpServers'][0]['url'].split(str(self.port), 1)[1]
+        tool = lambda n, a=None: json.loads(json.loads(self.req('POST', mcp_path, {'jsonrpc': '2.0', 'id': 1,
+            'method': 'tools/call', 'params': {'name': n, 'arguments': a or {}}})[2])['result']['content'][0]['text'])
+        chat_msg = lambda sid, text: self.req('POST', '/v1/messages', {
+            'model': 'anthropic/claude-sonnet-5.5', 'stream': False,
+            'metadata': {'user_id': json.dumps({'device_id': 'dev1', 'session_id': sid})},
+            'messages': [{'role': 'user', 'content': text}],
+        }, key=key)
+
+        ws = self.tmp / 'data' / 'nina' / 'workspace'
+
+        # 1. Chat A mentions unuploaded file1.csv -> pre-model intercept returns /drop link without hitting upstream.
+        SENT.clear()
+        st, _, raw = chat_msg('sess-chat-a', 'Please analyze file1.csv')
+        self.assertEqual(st, 200)
+        self.assertEqual(len(SENT), 0)
+        reply_a = json.loads(raw)['content'][0]['text']
+        self.assertIn('file1.csv', reply_a)
+        self.assertIn('&s=sess-chat-a', reply_a)
+        self.assertEqual(tool('io_files')['datasets'], [])
+
+        # 2. User uploads & approves file1.csv via the &s=sess-chat-a drop link.
+        t = json.loads((ws / 'drop.json').read_text())['token']
+        csv1 = b'Name,Village,Score\nAsha Sawant,Alibag,88\n'
+        st, _, out1 = self.req('POST', f'/drop/nina?t={t}&s=sess-chat-a', raw=csv1,
+                               headers={'X-IO-Filename': 'file1.csv'})
+        self.assertEqual(st, 200)
+        u1 = json.loads(out1)['next']
+        ds1 = json.loads(out1)['dataset']
+        self.assertIn('&s=sess-chat-a', u1)
+        self.req('POST', u1, raw=b'action=approve&hide=Name&hide=Village',
+                 headers={'Content-Type': 'application/x-www-form-urlencoded'})
+        self.assertEqual([d['dataset'] for d in tool('io_files')['datasets']], [ds1])
+        self.assertIn('sheets', tool('io_read', {'dataset': ds1}))
+
+        # Verify active_scope masks Alibag in Chat A
+        st, _, _ = chat_msg('sess-chat-a', 'Compare Alibag in file1.csv')
+        self.assertEqual(st, 200)
+        self.assertEqual(len(SENT), 1)
+        self.assertNotIn('Alibag', json.dumps(SENT[-1]['body']))
+
+        # 3. Chat B (brand-new session_id) starts completely isolated: 0 files, hard-rejects ds1, empty active_scope.
+        SENT.clear()
+        st, _, _ = chat_msg('sess-chat-b', 'weather in Alibag today')
+        self.assertEqual(st, 200)
+        self.assertEqual(len(SENT), 1)
+        self.assertIn('Alibag', json.dumps(SENT[-1]['body']))  # Chat A's hidden value does NOT leak into Chat B masking!
+        self.assertEqual(tool('io_files')['datasets'], [])
+        self.assertIn('error', tool('io_read', {'dataset': ds1}))
+        self.assertIn('error', tool('io_execute', {'dataset': ds1, 'sql': 'SELECT 1'}))
+
+        # Chat B mentions unuploaded file2.csv -> intercepted before upstream.
+        sent_before = len(SENT)
+        st, _, raw = chat_msg('sess-chat-b', 'Build dashboard from file2.csv')
+        self.assertEqual(st, 200)
+        self.assertEqual(len(SENT), sent_before)
+        self.assertIn('&s=sess-chat-b', json.loads(raw)['content'][0]['text'])
+
+        # 4. User uploads & approves file2.csv for Chat B.
+        csv2 = b'Name,Block,Amount\nRamesh Raut,Bhor,52000\n'
+        st, _, out2 = self.req('POST', f'/drop/nina?t={t}&s=sess-chat-b', raw=csv2,
+                               headers={'X-IO-Filename': 'file2.csv'})
+        u2, ds2 = json.loads(out2)['next'], json.loads(out2)['dataset']
+        self.req('POST', u2, raw=b'action=approve&hide=Name&hide=Block',
+                 headers={'Content-Type': 'application/x-www-form-urlencoded'})
+        self.assertEqual([d['dataset'] for d in tool('io_files')['datasets']], [ds2])
+        # Single-file ergonomic fallback: passing filename instead of 12-char hash resolves safely to ds2!
+        self.assertIn('sheets', tool('io_read', {'dataset': 'file2'}))
+        # Passing Chat A's real 12-char hash is STILL hard-rejected!
+        self.assertIn('error', tool('io_read', {'dataset': ds1}))
+
+        # 5. Switching back to Chat A restores Chat A's files and active_scope immediately.
+        st, _, _ = chat_msg('sess-chat-a', 'Back to Chat A on Alibag and Bhor')
+        self.assertEqual(st, 200)
+        self.assertEqual([d['dataset'] for d in tool('io_files')['datasets']], [ds1])
+        sent_a = json.dumps(SENT[-1]['body'])
+        self.assertNotIn('Alibag', sent_a)  # Chat A's file masked
+        self.assertIn('Bhor', sent_a)       # Chat B's file NOT masked in Chat A
+
+        # 6. Explicit "Use in this chat" pin/unpin on /drop works cleanly.
+        st, _, raw = self.req('POST', f'/drop/nina?t={t}&s=sess-chat-b', {'action': 'pin', 'dataset': ds1},
+                              headers={'Content-Type': 'application/json'})
+        self.assertEqual(st, 200)
+        self.assertEqual(set(json.loads(raw)['pinned']), {ds1, ds2})
+        st, _, raw = self.req('POST', f'/drop/nina?t={t}&s=sess-chat-b', {'action': 'unpin', 'dataset': ds1},
+                              headers={'Content-Type': 'application/json'})
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(raw)['pinned'], [ds2])
+
+        # 7. /lockstock/app per-chat isolation: two chats have completely separate pinned files.
+        st, hdrs, _ = self.req('POST', '/app/auth', {'key': key}, headers={'Content-Type': 'application/json'})
+        cookie = hdrs['Set-Cookie'].split(';', 1)[0]
+        ah = {'Cookie': cookie, 'X-IO-App': '1', 'Content-Type': 'application/json'}
+        c1 = json.loads(self.req('POST', '/app/chats', {}, headers=ah)[2])['chat']['id']
+        c2 = json.loads(self.req('POST', '/app/chats', {}, headers=ah)[2])['chat']['id']
+        st, _, _ = self.req('POST', '/app/pin', {'chat_id': c1, 'dataset': ds1, 'action': 'pin'}, headers=ah)
+        self.assertEqual(st, 200)
+        st1 = json.loads(self.req('GET', f'/app/state?chat={c1}', headers=ah)[2])
+        st2 = json.loads(self.req('GET', f'/app/state?chat={c2}', headers=ah)[2])
+        self.assertEqual([f['dataset'] for f in st1['active_scope']], [ds1])
+        self.assertEqual(st2['active_scope'], [])
+
+    def test_40_small_passthrough_withheld_tools_and_guards(self):
+        """Small (unmasked) direct pass-through in /app (zero masking, zero tools, isolated from masked files),
+        repetition-loop cutoff, Desktop Cowork/WebFetch tool stripping, and io_execute empty-cursor guard."""
+        def parse_sse(raw):
+            events = []
+            for block in raw.decode('utf-8').split('\n\n'):
+                if not block.strip():
+                    continue
+                ev, data = 'message', ''
+                for line in block.split('\n'):
+                    if line.startswith('event:'):
+                        ev = line[6:].strip()
+                    elif line.startswith('data:'):
+                        data += line[5:].strip()
+                if data:
+                    events.append((ev, json.loads(data)))
+            return events
+
+        # 1. Desktop WITHHELD_TOOLS strips WebFetch, WebSearch, mcp__workspace__web_fetch, and all mcp__cowork__* tools.
+        SENT.clear()
+        tools = [
+            {'name': 'mcp__io__io_files', 'input_schema': {'type': 'object'}},
+            {'name': 'WebFetch', 'input_schema': {'type': 'object'}},
+            {'name': 'WebSearch', 'input_schema': {'type': 'object'}},
+            {'name': 'mcp__workspace__web_fetch', 'input_schema': {'type': 'object'}},
+            {'name': 'mcp__cowork__read_widget_context', 'input_schema': {'type': 'object'}},
+            {'name': 'mcp__cowork__request_cowork_directory', 'input_schema': {'type': 'object'}},
+        ]
+        st, _, _ = self.req('POST', '/v1/messages', {
+            'model': 'anthropic/claude-sonnet-5.5', 'stream': False, 'tools': tools,
+            'messages': [{'role': 'user', 'content': 'hello'}],
+        }, key=self.key)
+        self.assertEqual(st, 200)
+        sent_tools = [t['name'] for t in SENT[-1]['body'].get('tools', [])]
+        self.assertEqual(sent_tools, ['mcp__io__io_files'])
+
+        # 2. Small (unmasked) in /app attaches raw file without touching datasets/ or vault, sends unmasked with 0 tools.
+        st, hdrs, _ = self.req('POST', '/app/auth', {'key': self.key}, headers={'Content-Type': 'application/json'})
+        cookie = hdrs['Set-Cookie'].split(';', 1)[0]
+        ah = {'Cookie': cookie, 'X-IO-App': '1', 'Content-Type': 'application/json'}
+        cid = json.loads(self.req('POST', '/app/chats', {}, headers=ah)[2])['chat']['id']
+        raw_csv = b'Name,Block,Income\nPrakash Kulkarni,Bhor,72000\n'
+        st, _, out = self.req('POST', '/app/raw-file', raw=raw_csv, headers={
+            'Cookie': cookie, 'X-IO-App': '1', 'X-IO-Filename': 'sample_raw.csv', 'X-IO-Chat': cid,
+        })
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(out)['file'], 'sample_raw.csv')
+        # Raw file is NOT added to masked datasets/
+        st_obj = json.loads(self.req('GET', f'/app/state?chat={cid}', headers=ah)[2])
+        self.assertFalse(any(f['file'] == 'sample_raw.csv' for c in st_obj['collections'] for f in c['files']))
+
+        SENT.clear()
+        st, _, raw = self.req('POST', '/app/chat', {
+            'chat_id': cid, 'model': 'mistralai/ministral-3b-2512',
+            'message': 'Summarize Prakash Kulkarni income',
+        }, headers=ah)
+        self.assertEqual(st, 200)
+        evs = dict(parse_sse(raw))
+        self.assertIn('answer', evs)
+        self.assertEqual(len(SENT), 1)
+        self.assertNotIn('tools', SENT[-1]['body'])
+        # Unmasked raw spreadsheet value went straight through!
+        self.assertIn('Prakash Kulkarni', json.dumps(SENT[-1]['body']))
+        self.assertIn('72000', json.dumps(SENT[-1]['body']))
+
+        # 3. Repetition-loop cutoff trims repeated phrases cleanly instead of dumping a wall of text.
+        loop_text = 'Let me fetch the details. ' * 15
+        st, _, raw = self.req('POST', '/app/chat', {
+            'chat_id': cid, 'model': 'mistralai/ministral-3b-2512', 'message': loop_text,
+        }, headers=ah)
+        self.assertEqual(st, 200)
+        ans_txt = dict(parse_sse(raw))['answer']['text']
+        self.assertIn('repetition loop', ans_txt)
+        self.assertLess(len(ans_txt), len(loop_text))
+
+    def test_41_join_self_signup_and_download_keys(self):
+        """Self-signup via /app/join (Cloudflare Access Email OTP headers) + Download keys on both /app/join and /app."""
+        import base64
+
+        def fake_jwt(email, exp_offset=3600):
+            hdr = base64.urlsafe_b64encode(b'{"alg":"RS256"}').rstrip(b'=').decode()
+            pay = base64.urlsafe_b64encode(json.dumps({'email': email, 'exp': int(time.time()) + exp_offset}).encode()).rstrip(b'=').decode()
+            return f'{hdr}.{pay}.sig'
+
+        # 1. No CF Access headers, or mismatched/expired JWT -> 403
+        self.assertEqual(self.req('GET', '/app/join')[0], 403)
+        self.assertEqual(self.req('GET', '/app/join', headers={
+            'Cf-Access-Authenticated-User-Email': 'asha@ngo.org',
+            'Cf-Access-Jwt-Assertion': fake_jwt('other@ngo.org'),
+        })[0], 403)
+        self.assertEqual(self.req('GET', '/app/join', headers={
+            'Cf-Access-Authenticated-User-Email': 'asha@ngo.org',
+            'Cf-Access-Jwt-Assertion': fake_jwt('asha@ngo.org', exp_offset=-600),
+        })[0], 403)
+
+        # 2. Optional join_allowlist.txt enforces allowed emails/@domains and custom budgets
+        allow = self.tmp / 'config' / 'join_allowlist.txt'
+        allow.write_text('# Workshop cohort\n@ngo.org 4\nasha@gmail.com 2.5\n')
+        try:
+            self.assertEqual(self.req('GET', '/app/join', headers={
+                'Cf-Access-Authenticated-User-Email': 'stranger@example.com',
+                'Cf-Access-Jwt-Assertion': fake_jwt('stranger@example.com'),
+            })[0], 403)
+
+            # 3. Allowed @ngo.org email signs up -> 200, sets io_app cookie, shows Open Web App + Download keys
+            cf_hdrs = {
+                'Cf-Access-Authenticated-User-Email': 'asha@ngo.org',
+                'Cf-Access-Jwt-Assertion': fake_jwt('asha@ngo.org'),
+            }
+            st, hdrs, raw = self.req('GET', '/app/join', headers=cf_hdrs)
+            self.assertEqual(st, 200)
+            self.assertIn(b'Open Web App', raw)
+            self.assertIn(b'Download keys', raw)
+            self.assertIn(b'/app/join/keys', raw)
+            sc = hdrs.get('Set-Cookie', '')
+            self.assertIn('io_app=', sc)
+            self.assertIn('Path=/app', sc)
+            cookie = sc.split(';', 1)[0]
+
+            # 4. GET /app/join/keys downloads valid io-asha.json; repeated call reuses the exact same key
+            st, khdrs, k1 = self.req('GET', '/app/join/keys', headers=cf_hdrs)
+            self.assertEqual(st, 200)
+            self.assertIn('attachment; filename="io-asha.json"', khdrs.get('Content-Disposition', ''))
+            self.assertIn('no-store', khdrs.get('Cache-Control', ''))
+            cfg1 = json.loads(k1)
+            self.assertTrue(cfg1['inferenceGatewayApiKey'].startswith('io-'))
+            self.assertTrue(cfg1['managedMcpServers'][0]['url'].startswith(f'http://127.0.0.1:{self.port}/mcp/'))
+
+            st, _, k2 = self.req('GET', '/app/join/keys', headers=cf_hdrs)
+            self.assertEqual(st, 200)
+            self.assertEqual(json.loads(k2)['inferenceGatewayApiKey'], cfg1['inferenceGatewayApiKey'])
+
+            # 5. Cookie from /app/join signs straight into /app/state AND /app/keys downloads the exact same config!
+            st, _, st_raw = self.req('GET', '/app/state', headers={'Cookie': cookie})
+            self.assertEqual(st, 200)
+            st_obj = json.loads(st_raw)
+            self.assertEqual(st_obj['user'], 'asha')
+            self.assertEqual(st_obj['budget_usd'], 4.0)
+
+            st, akhdrs, ak = self.req('GET', '/app/keys', headers={'Cookie': cookie})
+            self.assertEqual(st, 200)
+            self.assertIn('attachment; filename="io-asha.json"', akhdrs.get('Content-Disposition', ''))
+            self.assertEqual(json.loads(ak)['inferenceGatewayApiKey'], cfg1['inferenceGatewayApiKey'])
+
+            # 6. Same local-part email from another domain (asha@gmail.com) gets distinct username (asha2) & $2.50 budget
+            cf_hdrs2 = {
+                'Cf-Access-Authenticated-User-Email': 'asha@gmail.com',
+                'Cf-Access-Jwt-Assertion': fake_jwt('asha@gmail.com'),
+            }
+            st, hdrs2, _ = self.req('GET', '/app/join', headers=cf_hdrs2)
+            self.assertEqual(st, 200)
+            cookie2 = hdrs2['Set-Cookie'].split(';', 1)[0]
+            st_obj2 = json.loads(self.req('GET', '/app/state', headers={'Cookie': cookie2})[2])
+            self.assertEqual(st_obj2['user'], 'asha2')
+            self.assertEqual(st_obj2['budget_usd'], 2.5)
+        finally:
+            allow.unlink(missing_ok=True)
+
+    def test_42_desktop_xml_attach_url_guard_and_web_resilience(self):
+        """Desktop XML <file_path> attachment intercept, io_files direct upload_link, fake IO URL guard (preserving
+        legitimate links like Wikipedia), and Web /app max_tokens + truncation notice + mid-stream state safety."""
+        cfg_file = self.tmp / 'ravi.json'
+        subprocess.run([PY, '-I', str(ROOT / 'gateway' / 'gateway.py'), 'event-config', 'ravi', '--out', str(cfg_file)],
+                       env=self.env, check=True, capture_output=True)
+        cfg = json.loads(cfg_file.read_text())
+        key = cfg['inferenceGatewayApiKey']
+        mcp_path = cfg['managedMcpServers'][0]['url'].split(str(self.port), 1)[1]
+
+        # 1. Desktop <uploaded_files><file><file_path>.../foo.xlsx</file_path></file></uploaded_files> is intercepted
+        #    BEFORE calling the model (both underscored filenames and filenames with spaces).
+        sid = '99999999-aaaa-4bbb-8ccc-dddddddddddd'
+        meta = {'user_id': json.dumps({'session_id': sid})}
+        for fname in ('irrigation_grant_impact_2026.xlsx', 'Lipok Grant Data (2026).xlsx'):
+            before = len(SENT)
+            xml_msg = (f'<uploaded_files>\n<file><file_path>/sessions/abc/uploads/{fname}</file_path></file>\n'
+                       f'</uploaded_files>\n\ni want a dashboard from this excel')
+            s, _, r = self.req('POST', '/v1/messages', {
+                'model': 'anthropic/claude-sonnet-5.5', 'max_tokens': 64, 'stream': False, 'metadata': meta,
+                'messages': [{'role': 'user', 'content': xml_msg}],
+            }, key)
+            self.assertEqual(s, 200)
+            self.assertEqual(len(SENT), before, f'Desktop XML attachment {fname} must short-circuit pre-model')
+            txt = json.loads(r)['content'][0]['text']
+            self.assertIn(fname, txt)
+            self.assertIn(f'http://127.0.0.1:{self.port}/drop/ravi?t=', txt)
+            self.assertIn(f'&s={sid}', txt)
+
+        # 2. io_files returns upload_link (LINK_###) directly when no files are pinned to this session (no _url leak).
+        s, _, raw_mcp = self.req('POST', mcp_path, {
+            'jsonrpc': '2.0', 'id': 42, 'method': 'tools/call',
+            'params': {'name': 'io_files', 'arguments': {}},
+        })
+        self.assertEqual(s, 200)
+        files_res = json.loads(json.loads(raw_mcp)['result']['content'][0]['text'])
+        self.assertEqual(files_res['datasets'], [])
+        self.assertRegex(files_res.get('upload_link', ''), r'^LINK_\d+$')
+        self.assertNotIn('_url', files_res)
+
+        # 3. Fake IO URL guard catches https://io.stats.com/add/9f3a2c in BOTH SSE streaming (3-char chunks) and
+        #    non-streaming JSON, replacing it with the real drop link while leaving Wikipedia 100% untouched.
+        for stream in (True, False):
+            s, _, r = self.req('POST', '/v1/messages', {
+                'model': 'anthropic/claude-sonnet-5.5', 'max_tokens': 64, 'stream': stream, 'metadata': meta,
+                'messages': [{'role': 'user', 'content': '__FAKE_IO_URL_TEST__'}],
+            }, key)
+            self.assertEqual(s, 200)
+            if stream:
+                parts = []
+                for line in r.decode('utf-8').splitlines():
+                    if line.startswith('data:'):
+                        ev = json.loads(line[5:])
+                        if ev.get('type') == 'content_block_delta':
+                            parts.append(ev.get('delta', {}).get('text', ''))
+                shown = ''.join(parts)
+            else:
+                shown = json.loads(r)['content'][0]['text']
+            self.assertNotIn('io.stats.com', shown)
+            self.assertIn(f'http://127.0.0.1:{self.port}/drop/ravi?t=', shown)
+            self.assertIn('https://en.wikipedia.org/wiki/Drip_irrigation', shown)
+
+        # 4. Unit-level check on make_url_sanitizer for fabricated own-host URLs vs legitimate links.
+        sys.path.insert(0, str(ROOT / 'gateway'))
+        import gateway as gwmod
+        san = gwmod.make_url_sanitizer('https://silo.idli.cc/lockstock', 'LINK_099')
+        self.assertEqual(san('Visit https://en.wikipedia.org/wiki/India for info.'),
+                         'Visit https://en.wikipedia.org/wiki/India for info.')
+        self.assertEqual(san('Open https://silo.idli.cc/lockstock/app anytime.'),
+                         'Open https://silo.idli.cc/lockstock/app anytime.')
+        self.assertEqual(san('Drop at **https://io.stats.com/add/9f3a2c**.'),
+                         'Drop at **LINK_099**.')
+        self.assertEqual(san('Drop at https://silo.idli.cc/lockstock/drop/fake?t=abc.'),
+                         'Drop at LINK_099.')
+        self.assertIn('link unavailable', san('Dashboard: https://silo.idli.cc/lockstock/m/ravi/fake/?t=123'))
+
+        # 5. Web /app uses max_tokens=16384 for Large (masked), surfaces a clear notice on stop_reason=max_tokens,
+        #    persists user+assistant cleanly without duplicates, and keeps live thread intact on modal close.
+        st, hdrs, _ = self.req('POST', '/app/auth', {'key': key})
+        self.assertEqual(st, 200)
+        cookie = hdrs['Set-Cookie'].split(';', 1)[0]
+        app_hdrs = {'Cookie': cookie, 'X-IO-App': '1', 'Content-Type': 'application/json'}
+        _, _, app_html = self.req('GET', '/app', headers={'Cookie': cookie})
+        self.assertIn(b'keepThread: BUSY', app_html)
+        st, _, chat_raw = self.req('POST', '/app/chats', {'title': 'Truncate test'}, headers=app_hdrs)
+        self.assertEqual(st, 200)
+        cid = json.loads(chat_raw)['chat']['id']
+        # Keep-alive regression: POST /app/chats with '{}' followed by GET /app/state on the SAME socket must return 200.
+        kc = http.client.HTTPConnection('127.0.0.1', self.port, timeout=10)
+        try:
+            kc.request('POST', '/app/chats', body=b'{}', headers=app_hdrs)
+            r1 = kc.getresponse(); r1.read()
+            self.assertEqual(r1.status, 200)
+            kc.request('GET', f'/app/state?chat={cid}', headers={'Cookie': cookie})
+            r2 = kc.getresponse(); r2.read()
+            self.assertEqual(r2.status, 200)
+        finally:
+            kc.close()
+        st, _, sse = self.req('POST', '/app/chat', {
+            'chat_id': cid, 'message': '__WEB_TRUNCATE_TEST__', 'model': 'deepseek/deepseek-v4.1-flash',
+        }, headers=app_hdrs)
+        self.assertEqual(st, 200)
+        self.assertEqual(SENT[-1]['body']['max_tokens'], 32768)
+        sse_txt = sse.decode('utf-8')
+        self.assertIn('Now publishing the dashboard:', sse_txt)
+        self.assertIn('cut short by the output limit', sse_txt)
+        st, _, st_raw = self.req('GET', f'/app/state?chat={cid}', headers={'Cookie': cookie})
+        self.assertEqual(st, 200)
+        msgs = json.loads(st_raw)['chat']['messages']
+        self.assertEqual([m['role'] for m in msgs], ['user', 'assistant'])
+        self.assertEqual(msgs[0]['text'], '__WEB_TRUNCATE_TEST__')
+        self.assertIn('cut short by the output limit', msgs[1]['text'])
+
+        # 6. io_publish rejects broken HTML fetching non-existent ./data/summary.json when datasets=[]
+        s, _, pub_raw = self.req('POST', mcp_path, {
+            'jsonrpc': '2.0', 'id': 43, 'method': 'tools/call',
+            'params': {'name': 'io_publish', 'arguments': {
+                'title': 'Broken', 'html': '<script>fetch("./data/summary.json")</script>', 'datasets': [],
+            }},
+        })
+        self.assertEqual(s, 200)
+        pub_res = json.loads(json.loads(pub_raw)['result']['content'][0]['text'])
+        self.assertIn('error', pub_res)
+        self.assertIn('./data/', pub_res['error'])
 
 
 class RepeatedHeadings(unittest.TestCase):
@@ -1486,7 +1939,7 @@ class SharedHostname(unittest.TestCase):
             # Prefixed /lockstock/app serves public shell and scopes cookie to /lockstock/app
             st, _, out = req('GET', '/lockstock/app')
             self.assertEqual(st, 200)
-            self.assertIn(b'Idli IO', out)
+            self.assertIn(b'<title>IO</title>', out)
             st, hdrs, _ = req('POST', '/lockstock/app/auth', json.dumps({'key': cfg['inferenceGatewayApiKey']}).encode(),
                               {'Content-Type': 'application/json'})
             self.assertEqual(st, 200)

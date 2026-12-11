@@ -15,6 +15,10 @@ __pycache__/
 .env.*
 gateway.env
 keys.json
+emails.json
+public_emails.json
+guest.json
+join_allowlist.txt
 openrouter.json
 io-*.json
 *secret*

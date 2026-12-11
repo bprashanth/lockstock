@@ -49,9 +49,12 @@ TOOLS = [
      'description': 'Publish an HTML page (a dashboard or small app) as an IO mini: a private link the person can '
                     'open on any device and install. Publishing again with the same title makes a new version at '
                     'the same link. Write codes where real values go; IO puts the real values back only when the '
-                    'person opens the link. To load data live instead of embedding it, list the datasets and fetch '
-                    '"./data/<dataset>.json" (exactly this relative path, nothing added) from the page: it returns '
-                    'one entry per sheet, keyed by the table name io_read gave (e.g. {"attendance": {"columns": [...], "rows": [[...]]}}, so data.attendance.rows), with real values. The result has a link code (LINK_001): give it to '
+                    'person opens the link. Prefer embedding computed summary and chart data directly as inline JSON '
+                    'inside <script> (never invent ./data/summary.json or ./data/households.json filenames). Only if '
+                    'you want raw unmodified sheets loaded live, list the datasets and fetch ONLY "./data/<dataset>.json" '
+                    '(using the exact dataset id from io_files, nothing else): it returns one entry per sheet, keyed '
+                    'by the table name io_read gave (e.g. {"attendance": {"columns": [...], "rows": [[...]]}}, so '
+                    'data.attendance.rows), with real values. The result has a link code (LINK_001): give it to '
                     'the person exactly as written. The page may not load anything from other websites (no CDNs): '
                     'inline all scripts and styles. Pass the page straight to this tool: do not write it to a file '
                     'first (that writes the whole page twice and the person waits for both), and to fix a page, '
@@ -103,10 +106,10 @@ def _track_loop(user, ds, obj):
     return obj
 
 
-def call(gw, user, name, args, base_url):
+def call(gw, user, name, args, base_url, session_id=None):
     a = lambda *parts, method='GET', body=None, tables=None: ioservice.api(
         gw, user, method, list(parts), json.dumps(body).encode() if body is not None else b'', base_url,
-        tables=tables)[1]
+        tables=tables, session_id=session_id)[1]
     if name == 'io_add_file':
         out = a('drop')
         return {**out, 'note': 'Give the person this link code exactly as written. After they say done, call io_files.'}

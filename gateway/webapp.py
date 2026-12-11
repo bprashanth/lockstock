@@ -5,17 +5,22 @@ review spreadsheets inline, chat with privacy masking and one-click doubtful-PII
 exports, and open live dashboards side-by-side. Every model call routes through the gateway's own loopback /v1/messages
 (so ccproxy masking, leak checks, scoped vault, and budget enforcement are never bypassed).
 """
+import base64
 import collections
+import csv
 import datetime as dt
 import http.client
+import io as _io
 import json
 import os
 import re
 import secrets
 import threading
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 import hosted_mcp
 import ioservice
@@ -25,15 +30,27 @@ COOKIE_NAME = 'io_app'
 MAX_STEPS = 20
 AUTH_WINDOW_S = 60
 AUTH_MAX_FAILS = 10
+PUBLIC_MINT_WINDOW_S = 3600
+PUBLIC_MINT_MAX = 30
+RAW_MODEL_ID = 'mistralai/ministral-3b-2512'
+RAW_MAX_CHARS = 120_000
+VALID_TOOL_NAMES = {t['name'] for t in hosted_mcp.TOOLS}
+
+WEB_MODELS = [
+    {'id': RAW_MODEL_ID, 'display_name': 'Small (unmasked)', 'raw': True},
+    {'id': 'deepseek/deepseek-v4.1-flash', 'display_name': 'Large (masked)', 'raw': False},
+]
 
 _AUTH_LOCK = threading.Lock()
 _AUTH_FAILS = collections.defaultdict(list)  # ip -> [monotonic timestamps]
+_GUEST_MINTS = collections.defaultdict(list)  # ip -> [monotonic timestamps]
 
 WEB_SYSTEM_NOTE = (
     'The person is chatting in the IO web app. They can drop or add spreadsheets directly in the sidebar or chat box '
     '(or use the link from io_add_file). Always call io_files first when they ask about a file, use io_execute for '
     'exact calculations, io_publish for interactive dashboards, and io_export for downloadable Excel files. Keep '
-    'answers clear and concise.'
+    'io_publish HTML clean, compact, and self-contained (under 12 KB) so it publishes quickly. Keep answers clear and '
+    'concise.'
 )
 
 
@@ -78,7 +95,7 @@ def _is_https(gw, h, req_base):
 
 def _cookie_header(gw, h, value, req_base, clear=False):
     path = f'{req_base}/app'
-    parts = [f'{COOKIE_NAME}={value}', f'Path={path}', 'HttpOnly', 'SameSite=Strict']
+    parts = [f'{COOKIE_NAME}={value}', f'Path={path}', 'HttpOnly', 'SameSite=Lax']
     if _is_https(gw, h, req_base):
         parts.append('Secure')
     if clear:
@@ -147,6 +164,7 @@ def _ensure_ws(gw, user):
 def _read_json_body(h, max_bytes=2_000_000):
     n = int(h.headers.get('Content-Length', '0') or 0)
     if n < 0 or n > max_bytes:
+        h.close_connection = True
         return None, 413
     raw = h.rfile.read(n) if n else b'{}'
     try:
@@ -155,11 +173,22 @@ def _read_json_body(h, max_bytes=2_000_000):
         return None, 400
 
 
+def _drain_small_body(h, max_bytes=4096):
+    n = int(h.headers.get('Content-Length', '0') or 0)
+    if 0 < n <= max_bytes:
+        h.rfile.read(n)
+    elif n > max_bytes:
+        h.close_connection = True
+
+
 def _send_json(h, status, obj, cookie=None):
     data = json.dumps(obj, ensure_ascii=False).encode('utf-8')
     h.send_response(status)
     if cookie:
         h.send_header('Set-Cookie', cookie)
+    if status >= 400 and h.command in ('POST', 'PUT', 'PATCH', 'DELETE'):
+        h.send_header('Connection', 'close')
+        h.close_connection = True
     h.send_header('Content-Type', 'application/json; charset=utf-8')
     h.send_header('Content-Length', str(len(data)))
     h.send_header('Cache-Control', 'no-store')
@@ -169,9 +198,11 @@ def _send_json(h, status, obj, cookie=None):
     return True
 
 
-def _send_html(h, status, page):
+def _send_html(h, status, page, cookie=None):
     data = page.encode('utf-8')
     h.send_response(status)
+    if cookie:
+        h.send_header('Set-Cookie', cookie)
     h.send_header('Content-Type', 'text/html; charset=utf-8')
     h.send_header('Content-Length', str(len(data)))
     h.send_header('Cache-Control', 'no-store')
@@ -308,21 +339,41 @@ def _active_scope_info(ws):
     return out
 
 
+def _pinned_info(ws, sid):
+    if not sid:
+        return []
+    out = []
+    for ds in (ws.pinned_datasets(sid) or []):
+        try:
+            if not ws.approved(ds):
+                continue
+            m = ws.meta(ds)
+            out.append({'dataset': ds, 'file': m.get('file', ds)})
+        except (KeyError, OSError, ValueError):
+            continue
+    return out
+
+
 def _state_payload(gw, who, req_base, chat_id=None):
     user = who['user']
     ws = _ensure_ws(gw, user)
     drop_tok = ws.drop_token()
-    cols = ws.collections(user, req_base)
-    minis = _list_minis(ws, user, req_base, gw.public_url)
     chats = _list_chats(ws)
-    models = [{'id': m['id'], 'display_name': m['display_name']} for m in gw.models]
+    eff_cid = chat_id if _valid_chat_id(chat_id) else (chats[0]['id'] if chats else None)
+    if eff_cid:
+        ws.select_session(eff_cid)
+    cols = ws.collections(user, req_base, sid=eff_cid)
+    minis = _list_minis(ws, user, req_base, gw.public_url)
+    models = list(WEB_MODELS)
+    s_qs = f'&s={eff_cid}' if eff_cid else ''
     payload = {
         'user': user,
+        'needs_email': _needs_email(gw, user),
         'budget_usd': float(who.get('budget_usd', 5.0)),
         'spent_usd': round(float(gw.usage.spent_usd(user)), 4),
-        'drop_url': f'{req_base}/drop/{user}?t={drop_tok}',
+        'drop_url': f'{req_base}/drop/{user}?t={drop_tok}{s_qs}',
         'collections': cols,
-        'active_scope': _active_scope_info(ws),
+        'active_scope': _pinned_info(ws, eff_cid) if eff_cid else [],
         'minis': minis,
         'chats': chats,
         'models': models,
@@ -457,6 +508,76 @@ def _tool_label(name, args):
     return f'Running {name}'
 
 
+def _trim_repetition(text):
+    """Detect and cut classic small-model degeneration loops (e.g. a 12-120 char phrase repeated 5+ times in a row)."""
+    if not isinstance(text, str) or len(text) < 120:
+        return text
+    m = re.search(r'(.{12,120}?)(?:\s*\1){4,}', text, re.S)
+    if not m:
+        return text
+    head = text[:m.start() + len(m.group(1))].rstrip()
+    return (head + '\n\n_(Stopped: model entered a repetition loop.)_').strip()
+
+
+def _parse_raw_spreadsheet(filename, data):
+    """Parse an uploaded .xlsx/.xlsm/.csv directly to plain CSV text for Small (unmasked) pass-through mode."""
+    name = re.sub(r'[^\w.\- ()]+', '_', Path(filename).name)[:120] or 'file.xlsx'
+    if name.lower().endswith('.csv'):
+        for enc in ('utf-8-sig', 'utf-16', 'cp1252', 'latin-1'):
+            try:
+                text = data.decode(enc)
+                break
+            except UnicodeDecodeError:
+                continue
+        rows = len(text.splitlines())
+        body = f'=== SHEET: {name} ===\n{text}'
+        return {'name': name, 'sheets': [name], 'rows': rows, 'text': body[:RAW_MAX_CHARS],
+                'truncated': len(body) > RAW_MAX_CHARS}
+    from openpyxl import load_workbook
+    wb = load_workbook(_io.BytesIO(data), data_only=True, read_only=True)
+    parts, total_rows, sheets = [], 0, list(wb.sheetnames)
+    try:
+        for sname in sheets:
+            ws = wb[sname]
+            buf = _io.StringIO()
+            w = csv.writer(buf)
+            for row in ws.iter_rows(values_only=True):
+                w.writerow(['' if v is None else v for v in row])
+                total_rows += 1
+                if buf.tell() > RAW_MAX_CHARS:
+                    break
+            parts.append(f'=== SHEET: {sname} ===\n' + buf.getvalue())
+            if sum(len(p) for p in parts) > RAW_MAX_CHARS:
+                break
+    finally:
+        wb.close()
+    body = '\n'.join(parts)
+    return {'name': name, 'sheets': sheets, 'rows': total_rows, 'text': body[:RAW_MAX_CHARS],
+            'truncated': len(body) > RAW_MAX_CHARS}
+
+
+def _call_upstream_raw(gw, payload):
+    """Send a direct, unmasked request to upstream (OpenRouter) for Small (unmasked) mode. Zero masking, zero tools."""
+    url = gw.upstream.rstrip('/') + '/v1/messages'
+    body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+    req = urllib.request.Request(url, data=body, method='POST', headers={
+        'Authorization': 'Bearer ' + gw.upstream_key,
+        'Content-Type': 'application/json',
+        'anthropic-version': '2023-06-01',
+        'User-Agent': 'IO-WebApp-Raw/1.0',
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return r.status, json.loads(r.read().decode('utf-8') or '{}')
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode('utf-8', 'replace')
+        try:
+            obj = json.loads(raw)
+        except ValueError:
+            obj = {'type': 'error', 'error': {'message': raw[:200] or f'HTTP {e.code}'}}
+        return e.code, obj
+
+
 def _call_messages_loopback(port, key, payload):
     body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
     conn = http.client.HTTPConnection('127.0.0.1', port, timeout=300)
@@ -518,9 +639,72 @@ def _handle_chat(gw, h, who, key, req_base):
         chat = _new_chat(title=title)
 
     model = body.get('model')
-    allowed_ids = {m['id'] for m in gw.models}
+    allowed_ids = {m['id'] for m in WEB_MODELS}
     if model not in allowed_ids:
-        model = gw.models[0]['id']
+        model = WEB_MODELS[0]['id']
+
+    # Direct pass-through mode for Small (unmasked): bypasses ccproxy, DuckDB, and workspace/datasets completely.
+    if model == RAW_MODEL_ID:
+        _sse_start(h)
+        _sse_emit(h, 'start', {'chat_id': chat['id'], 'title': chat['title']})
+        _sse_emit(h, 'status', {'text': 'Sending direct (unmasked)...'})
+        raw_files = chat.get('raw_files') or []
+        raw_ctx = '\n\n'.join(f['text'] for f in raw_files if f.get('text'))
+        api_messages = []
+        for idx, m in enumerate((chat.get('messages') or [])[-24:]):
+            role = m.get('role')
+            txt = m.get('text') or ''
+            if role in ('user', 'assistant') and txt:
+                if idx == 0 and role == 'user' and raw_ctx:
+                    txt = f"Here is the spreadsheet data:\n\n{raw_ctx}\n\nQuestion:\n{txt}"
+                api_messages.append({'role': role, 'content': txt})
+        cur_msg = message
+        if not api_messages and raw_ctx:
+            cur_msg = f"Here is the spreadsheet data:\n\n{raw_ctx}\n\nQuestion:\n{message}"
+        api_messages.append({'role': 'user', 'content': cur_msg})
+        chat['messages'].append({'role': 'user', 'text': message, 'at': _now()})
+        if len(chat['messages']) == 1:
+            chat['title'] = re.sub(r'\s+', ' ', message)[:52]
+        _save_chat(ws, chat)
+        payload = {
+            'model': model,
+            'max_tokens': 4096,
+            'temperature': 0.2,
+            'messages': api_messages,
+        }
+        t0 = time.monotonic()
+        try:
+            status, resp = _call_upstream_raw(gw, payload)
+        except Exception as e:
+            _sse_emit(h, 'error', {'message': f'Upstream error: {type(e).__name__}'})
+            _sse_emit(h, 'done', {'error': True})
+            return True
+        if status != 200 or resp.get('type') == 'error':
+            err_msg = ((resp.get('error') or {}).get('message') if isinstance(resp, dict) else None) or f'Request failed (HTTP {status})'
+            _sse_emit(h, 'error', {'message': err_msg})
+            _sse_emit(h, 'done', {'error': True})
+            return True
+        usage = resp.get('usage') if isinstance(resp.get('usage'), dict) else {}
+        if usage:
+            gw.usage.add(user, model, usage)
+        gw.log(user, {'time': _now(), 'method': 'POST', 'path': '/app/chat', 'status': 'passthrough',
+                      'model': model, 'usage': usage, 'duration_ms': int((time.monotonic() - t0) * 1000)})
+        answer_text = _trim_repetition(_text_blocks(resp.get('content')).strip()) or 'Done.'
+        if resp.get('stop_reason') == 'max_tokens':
+            answer_text += '\n\n_(Reply was cut short by the output limit. Ask me to continue in a follow-up message.)_'
+        chat['messages'].append({'role': 'assistant', 'text': answer_text, 'steps': [], 'artifacts': [],
+                                 'mode': 'passthrough', 'at': _now()})
+        _save_chat(ws, chat)
+        _sse_emit(h, 'answer', {
+            'chat_id': chat['id'], 'title': chat['title'], 'text': answer_text,
+            'steps': [], 'artifacts': [],
+            'budget_usd': float(who.get('budget_usd', 5.0)),
+            'spent_usd': round(float(gw.usage.spent_usd(user)), 4),
+        })
+        _sse_emit(h, 'done', {'ok': True})
+        return True
+
+    ws.select_session(chat['id'])
 
     skip_doubt = bool(body.get('skip_doubt'))
     if not skip_doubt and who.get('mode', 'protect') == 'protect':
@@ -541,11 +725,17 @@ def _handle_chat(gw, h, who, key, req_base):
         if role in ('user', 'assistant') and txt:
             api_messages.append({'role': role, 'content': txt})
     api_messages.append({'role': 'user', 'content': message})
+    chat['messages'].append({'role': 'user', 'text': message, 'at': _now()})
+    if len(chat['messages']) == 1:
+        chat['title'] = re.sub(r'\s+', ' ', message)[:52]
+    _save_chat(ws, chat)
 
     tools = _anthropic_tools()
     steps = []
     artifacts = []
     final_chunks = []
+    truncated = False
+    seen_tool_calls = collections.Counter()
     proxy = gw.proxy(user)
     port = h.server.server_port
 
@@ -553,8 +743,9 @@ def _handle_chat(gw, h, who, key, req_base):
         _sse_emit(h, 'status', {'text': 'Thinking...' if step_idx == 0 else 'Analyzing tool results...'})
         payload = {
             'model': model,
-            'max_tokens': 4096,
+            'max_tokens': 32768,
             'system': WEB_SYSTEM_NOTE,
+            'metadata': {'user_id': json.dumps({'session_id': chat['id']})},
             'tools': tools,
             'messages': api_messages,
             'stream': False,
@@ -575,10 +766,13 @@ def _handle_chat(gw, h, who, key, req_base):
         content = resp.get('content') if isinstance(resp.get('content'), list) else []
         tool_uses = [b for b in content if isinstance(b, dict) and b.get('type') == 'tool_use']
         step_text = _text_blocks(content).strip()
+        stop_reason = resp.get('stop_reason')
 
-        if not tool_uses or resp.get('stop_reason') != 'tool_use':
+        if not tool_uses or stop_reason != 'tool_use':
             if step_text:
                 final_chunks.append(step_text)
+            if stop_reason == 'max_tokens':
+                truncated = True
             break
 
         # Keep assistant turn with coded tool inputs so ccproxy's tool_use_ledger matches cleanly on the next turn.
@@ -607,10 +801,17 @@ def _handle_chat(gw, h, who, key, req_base):
             steps.append(step_rec)
             _sse_emit(h, 'step', step_rec)
 
-            try:
-                raw_res = hosted_mcp.call(gw, user, tname, coded_input, gw.public_url)
-            except Exception as e:
-                raw_res = {'error': type(e).__name__}
+            call_sig = (tname, json.dumps(coded_input, sort_keys=True, ensure_ascii=False))
+            seen_tool_calls[call_sig] += 1
+            if tname not in VALID_TOOL_NAMES:
+                raw_res = {'error': f'Unknown tool. Available tools: {", ".join(sorted(VALID_TOOL_NAMES))}'}
+            elif seen_tool_calls[call_sig] > 3:
+                raw_res = {'error': 'Loop detected: stop repeating the exact same tool call and answer the user now.'}
+            else:
+                try:
+                    raw_res = hosted_mcp.call(gw, user, tname, coded_input, gw.public_url, session_id=chat['id'])
+                except Exception as e:
+                    raw_res = {'error': type(e).__name__}
 
             # Capture structured UI cards for live dashboards and Excel exports before stripping _url.
             if isinstance(raw_res, dict) and raw_res.get('_url'):
@@ -657,11 +858,10 @@ def _handle_chat(gw, h, who, key, req_base):
         api_messages.append({'role': 'assistant', 'content': echo_content})
         api_messages.append({'role': 'user', 'content': tool_results})
 
-    answer_text = '\n\n'.join(final_chunks).strip() or 'Done.'
-    chat['messages'].append({'role': 'user', 'text': message, 'at': _now()})
+    if truncated:
+        final_chunks.append('_(Reply was cut short by the output limit. Ask me to continue or publish the dashboard in a follow-up message.)_')
+    answer_text = _trim_repetition('\n\n'.join(final_chunks).strip()) or 'Done.'
     chat['messages'].append({'role': 'assistant', 'text': answer_text, 'steps': steps, 'artifacts': artifacts, 'at': _now()})
-    if len(chat['messages']) == 2:
-        chat['title'] = re.sub(r'\s+', ' ', message)[:52]
     _save_chat(ws, chat)
 
     _sse_emit(h, 'answer', {
@@ -677,14 +877,295 @@ def _handle_chat(gw, h, who, key, req_base):
     return True
 
 
+def _cf_verified_email(h):
+    """Extract verified email from Cloudflare Access headers on /app/join.
+    Requires both Cf-Access-Authenticated-User-Email and an unexpired Cf-Access-Jwt-Assertion whose payload email
+    matches, so a misconfigured Bypass rule or spoofed header cannot mint keys."""
+    email = (h.headers.get('Cf-Access-Authenticated-User-Email') or '').strip().lower()
+    jwt_tok = (h.headers.get('Cf-Access-Jwt-Assertion') or '').strip()
+    if not email or '@' not in email or not jwt_tok:
+        return None
+    parts = jwt_tok.split('.')
+    if len(parts) != 3:
+        return None
+    try:
+        pad = '=' * (-len(parts[1]) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(parts[1] + pad).decode('utf-8'))
+    except Exception:
+        return None
+    jwt_email = str(payload.get('email') or '').strip().lower()
+    exp = payload.get('exp')
+    if jwt_email != email:
+        return None
+    if not isinstance(exp, (int, float)) or exp < time.time() - 60:
+        return None
+    return email
+
+
+def _join_allowlist_budget(gw, email):
+    """Check optional ~/.config/lockstock/join_allowlist.txt (lines: 'email [budget]' or '@domain [budget]').
+    Returns (allowed: bool, budget_usd: float)."""
+    default_budget = float(os.environ.get('LOCKSTOCK_JOIN_BUDGET_USD', '3.0'))
+    p = gw.config_dir / 'join_allowlist.txt'
+    if not p.is_file():
+        return True, default_budget
+    domain = '@' + email.split('@', 1)[1]
+    domain_hit = None
+    for raw in p.read_text(encoding='utf-8').splitlines():
+        line = raw.split('#', 1)[0].strip()
+        if not line:
+            continue
+        toks = line.split()
+        entry = toks[0].lower()
+        try:
+            b = float(toks[1]) if len(toks) > 1 else default_budget
+        except ValueError:
+            b = default_budget
+        if entry == email:
+            return True, b
+        if entry.startswith('@') and entry == domain:
+            domain_hit = b
+    if domain_hit is not None:
+        return True, domain_hit
+    return False, default_budget
+
+
+def _provision_for_email(gw, email, budget_usd):
+    """Idempotently map verified email -> username + io-<user>.json config (reusing valid existing config)."""
+    emails_path = gw.config_dir / 'emails.json'
+    with gw.lock:
+        try:
+            emap = json.loads(emails_path.read_text(encoding='utf-8')) if emails_path.is_file() else {}
+        except (OSError, ValueError):
+            emap = {}
+        user = emap.get(email)
+        if not user:
+            local = email.split('@', 1)[0]
+            base = re.sub(r'[^a-z0-9]+', '', local.lower())[:20] or 'user'
+            taken = set(emap.values()) | {v.get('user') for v in gw.keys.load().values() if isinstance(v, dict)}
+            if gw.data_dir.is_dir():
+                taken |= {d.name for d in gw.data_dir.iterdir() if d.is_dir()}
+            cand, n = base, 2
+            while cand in taken:
+                cand = f'{base[:17]}{n}'
+                n += 1
+            user = cand
+            emap[email] = user
+            _write_private(emails_path, json.dumps(emap, indent=1, sort_keys=True))
+    cfg_path = gw.data_dir / 'run' / f'io-{user}.json'
+    if cfg_path.is_file():
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
+            key = cfg.get('inferenceGatewayApiKey', '')
+            if key and gw.keys.lookup(key):
+                _ensure_ws(gw, user)
+                return user, key, cfg
+        except (OSError, ValueError):
+            pass
+    key, mcp = gw.keys.issue(user, budget_usd=budget_usd)
+    cfg = gw.make_event_config(key, mcp)
+    _write_private(cfg_path, json.dumps(cfg, indent=2))
+    _ensure_ws(gw, user)
+    return user, key, cfg
+
+
+_EMAIL_RE = re.compile(r'^[^@\s]+@[^@\s]+\.[^@\s]+$')
+
+
+def _needs_email(gw, user):
+    p = gw.data_dir / user / 'guest.json'
+    if not p.is_file():
+        return False
+    try:
+        info = json.loads(p.read_text(encoding='utf-8'))
+        return not bool((info.get('email') or '').strip())
+    except (OSError, ValueError):
+        return False
+
+
+def _save_guest_email(gw, user, email):
+    p = gw.data_dir / user / 'guest.json'
+    try:
+        info = json.loads(p.read_text(encoding='utf-8')) if p.is_file() else {'user': user}
+    except (OSError, ValueError):
+        info = {'user': user}
+    info['email'] = email
+    info['email_at'] = _now()
+    _write_private(p, json.dumps(info, indent=1))
+    reg = gw.config_dir / 'public_emails.json'
+    with gw.lock:
+        try:
+            rmap = json.loads(reg.read_text(encoding='utf-8')) if reg.is_file() else {}
+        except (OSError, ValueError):
+            rmap = {}
+        rmap[user] = {'email': email, 'at': info['email_at']}
+        _write_private(reg, json.dumps(rmap, indent=1, sort_keys=True))
+
+
+def _provision_guest(gw, budget_usd=None):
+    """Auto-assign a unique username (user-<6 hex>) + IO key/config for a public /app visitor."""
+    if budget_usd is None:
+        try:
+            budget_usd = float(os.environ.get('LOCKSTOCK_PUBLIC_BUDGET_USD',
+                                              os.environ.get('LOCKSTOCK_JOIN_BUDGET_USD', '3.0')))
+        except ValueError:
+            budget_usd = 3.0
+    with gw.lock:
+        taken = {v.get('user') for v in gw.keys.load().values() if isinstance(v, dict)}
+        if gw.data_dir.is_dir():
+            taken |= {d.name for d in gw.data_dir.iterdir() if d.is_dir()}
+        user = f'user-{secrets.token_hex(3)}'
+        while user in taken:
+            user = f'user-{secrets.token_hex(3)}'
+        key, mcp = gw.keys.issue(user, budget_usd=budget_usd)
+    cfg = gw.make_event_config(key, mcp)
+    _write_private(gw.data_dir / 'run' / f'io-{user}.json', json.dumps(cfg, indent=2))
+    _ensure_ws(gw, user)
+    _write_private(gw.data_dir / user / 'guest.json', json.dumps({'user': user, 'email': None, 'created': _now()}, indent=1))
+    return user, key, cfg
+
+
+def _guest_mint_allowed(ip):
+    now = time.monotonic()
+    with _AUTH_LOCK:
+        stamps = [t for t in _GUEST_MINTS.get(ip, ()) if now - t < PUBLIC_MINT_WINDOW_S]
+        if len(stamps) >= PUBLIC_MINT_MAX:
+            _GUEST_MINTS[ip] = stamps
+            return False
+        stamps.append(now)
+        _GUEST_MINTS[ip] = stamps
+        return True
+
+
+def _get_or_mint_user_config(gw, who, cur_key):
+    """Return (filename, cfg_dict, new_key_or_None) for an already signed-in /app user clicking Download keys."""
+    user = who['user']
+    cfg_path = gw.data_dir / 'run' / f'io-{user}.json'
+    if cfg_path.is_file():
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
+            k = cfg.get('inferenceGatewayApiKey', '')
+            if k and gw.keys.lookup(k):
+                return f'io-{user}.json', cfg, None
+        except (OSError, ValueError):
+            pass
+    key, mcp = gw.keys.issue(user, mode=who.get('mode', 'protect'), budget_usd=float(who.get('budget_usd', 3.0)))
+    cfg = gw.make_event_config(key, mcp)
+    _write_private(cfg_path, json.dumps(cfg, indent=2))
+    return f'io-{user}.json', cfg, key
+
+
+def _send_config_download(h, filename, cfg, cookie=None):
+    data = (json.dumps(cfg, indent=2) + '\n').encode('utf-8')
+    h.send_response(200)
+    if cookie:
+        h.send_header('Set-Cookie', cookie)
+    h.send_header('Content-Type', 'application/json; charset=utf-8')
+    h.send_header('Content-Disposition', f'attachment; filename="{filename}"')
+    h.send_header('Content-Length', str(len(data)))
+    h.send_header('Cache-Control', 'no-store, private')
+    h.send_header('Referrer-Policy', 'no-referrer')
+    h.end_headers()
+    h.wfile.write(data)
+    return True
+
+
+def _join_page(email, user, app_url, keys_url):
+    import html as _html
+    e = _html.escape(email)
+    u = _html.escape(user)
+    au = _html.escape(app_url)
+    ku = _html.escape(keys_url)
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>IO - Join</title>
+<style>
+:root{{--bg:#212329;--surface:#2a2d34;--line:#363b45;--ink:#ecebe6;--muted:#989ca6;--accent:#e2a05f;--accent-ink:#1a1c20;--accent-soft:rgba(226,160,95,.14)}}
+*{{box-sizing:border-box}} html,body{{height:100%;margin:0;background:var(--bg);color:var(--ink);font:14.5px/1.5 -apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;display:flex;align-items:center;justify-content:center;padding:24px}}
+.card{{width:100%;max-width:360px;background:var(--surface);border:1px solid var(--line);border-radius:18px;padding:26px;display:flex;flex-direction:column;gap:16px;box-shadow:0 10px 30px rgba(0,0,0,.35)}}
+.brand{{display:flex;align-items:center;gap:9px;font-weight:600;font-size:15.5px}}
+.mark{{width:26px;height:26px;border-radius:7px;background:var(--accent-soft);border:1px solid var(--accent);display:inline-flex;align-items:center;justify-content:center;color:var(--accent)}}
+.sub{{color:var(--muted);font-size:13px;margin:0;word-break:break-all}}
+.acts{{display:flex;flex-direction:column;gap:10px;margin-top:4px}}
+.btn{{display:inline-flex;align-items:center;justify-content:center;padding:10px 14px;border-radius:10px;border:1px solid var(--line);text-decoration:none;color:var(--ink);font-weight:600;font-size:14px}}
+.btn:hover{{border-color:var(--accent)}}
+.btn.primary{{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}}
+</style></head><body>
+<div class="card">
+  <div class="brand"><span class="mark"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><circle cx="12" cy="12" r="6"/></svg></span><span>IO</span></div>
+  <p class="sub">{e} ({u})</p>
+  <div class="acts">
+    <a class="btn primary" href="{au}">Open Web App</a>
+    <a class="btn" href="{ku}" download="io-{u}.json">Download keys</a>
+  </div>
+</div></body></html>"""
+
+
+def handle_join(gw, h, path):
+    """Handle /app/join and /app/join/keys behind Cloudflare Access Email OTP."""
+    req_base = _req_base(gw, h)
+    if h.command != 'GET':
+        _send_json(h, 405, {'error': 'Method not allowed'})
+        return True, None, 405
+    email = _cf_verified_email(h)
+    if not email:
+        _send_html(h, 403, '<!doctype html><body style="background:#212329;color:#ecebe6;font:15px system-ui;padding:40px">Sign in with Cloudflare Access first.</body>')
+        return True, None, 403
+    allowed, budget = _join_allowlist_budget(gw, email)
+    if not allowed:
+        _send_html(h, 403, '<!doctype html><body style="background:#212329;color:#ecebe6;font:15px system-ui;padding:40px">Your email is not on the invite list.</body>')
+        return True, None, 403
+    user, key, cfg = _provision_for_email(gw, email, budget)
+    cookie = _cookie_header(gw, h, key, req_base, clear=False)
+    if path == '/app/join/keys':
+        _send_config_download(h, f'io-{user}.json', cfg, cookie=cookie)
+        return True, user, 200
+    if path == '/app/join':
+        page = _join_page(email, user, f'{req_base}/app', f'{req_base}/app/join/keys')
+        data = page.encode('utf-8')
+        h.send_response(200)
+        h.send_header('Set-Cookie', cookie)
+        h.send_header('Content-Type', 'text/html; charset=utf-8')
+        h.send_header('Content-Length', str(len(data)))
+        h.send_header('Cache-Control', 'no-store')
+        h.send_header('Referrer-Policy', 'no-referrer')
+        h.end_headers()
+        h.wfile.write(data)
+        return True, user, 200
+    _send_json(h, 404, {'error': 'Not found'})
+    return True, user, 404
+
+
 # ---------- HTTP router ----------
 
 def handle(gw, h, path):
     """Handle /app and /app/* routes. Returns (handled: bool, user: str|None, status: str|int)."""
     req_base = _req_base(gw, h)
 
+    if path == '/app/' and h.command in ('GET', 'HEAD'):
+        h.send_response(302)
+        h.send_header('Location', f'{req_base}/app')
+        h.send_header('Content-Length', '0')
+        h.end_headers()
+        return True, None, 302
+
     if path == '/app' and h.command in ('GET', 'HEAD'):
+        qs = parse_qs(h.path.split('?', 1)[1]) if '?' in h.path else {}
         who, _ = _auth_user(gw, h)
+        cookie = None
+        assigned_user = who['user'] if who else None
+        if h.command == 'GET' and not who and (qs.get('login') or [''])[0] != '1':
+            email = _cf_verified_email(h)
+            if email:
+                allowed, budget = _join_allowlist_budget(gw, email)
+                if allowed:
+                    assigned_user, key, _ = _provision_for_email(gw, email, budget)
+                    who = gw.keys.lookup(key)
+                    cookie = _cookie_header(gw, h, key, req_base, clear=False)
+            elif _guest_mint_allowed(_client_ip(h)):
+                assigned_user, key, _ = _provision_guest(gw)
+                who = gw.keys.lookup(key)
+                cookie = _cookie_header(gw, h, key, req_base, clear=False)
         page = WEB_HTML.replace('<html lang="en">', f'<html lang="en" data-auth="{"1" if who else "0"}">', 1)
         if h.command == 'HEAD':
             data = page.encode('utf-8')
@@ -695,9 +1176,9 @@ def handle(gw, h, path):
             h.send_header('Referrer-Policy', 'no-referrer')
             h.send_header('X-Frame-Options', 'SAMEORIGIN')
             h.end_headers()
-            return True, None, 200
-        _send_html(h, 200, page)
-        return True, None, 200
+            return True, assigned_user, 200
+        _send_html(h, 200, page, cookie=cookie)
+        return True, assigned_user, 200
 
     if path == '/app/auth' and h.command == 'POST':
         ip = _client_ip(h)
@@ -725,6 +1206,7 @@ def handle(gw, h, path):
         if h.headers.get('X-IO-App') != '1':
             _send_json(h, 403, {'error': 'Missing app header'})
             return True, None, 403
+        _drain_small_body(h)
         who, _ = _auth_user(gw, h)
         cookie = _cookie_header(gw, h, '', req_base, clear=True)
         _send_json(h, 200, {'ok': True}, cookie=cookie)
@@ -748,10 +1230,72 @@ def handle(gw, h, path):
         _send_json(h, 200, _state_payload(gw, who, req_base, chat_id=cid))
         return True, user, 200
 
+    if path == '/app/email' and h.command == 'POST':
+        body, st = _read_json_body(h, max_bytes=4096)
+        if st != 200 or not isinstance(body, dict):
+            _send_json(h, st if st != 200 else 400, {'error': 'Invalid JSON'})
+            return True, user, st
+        email = str(body.get('email') or '').strip().lower()
+        if not email or len(email) > 254 or not _EMAIL_RE.match(email):
+            _send_json(h, 400, {'error': 'Enter a valid email address.'})
+            return True, user, 400
+        _save_guest_email(gw, user, email)
+        _send_json(h, 200, {'ok': True, 'user': user, 'email': email})
+        return True, user, 200
+
+    if _needs_email(gw, user):
+        _send_json(h, 403, {'error': 'Enter your email first.'})
+        return True, user, 403
+
+    if path == '/app/keys' and h.command == 'GET':
+        fname, cfg, new_key = _get_or_mint_user_config(gw, who, key)
+        cookie = _cookie_header(gw, h, new_key, req_base, clear=False) if new_key else None
+        _send_config_download(h, fname, cfg, cookie=cookie)
+        return True, user, 200
+
     if path == '/app/chats' and h.command == 'POST':
+        body, st = _read_json_body(h, max_bytes=10_000)
+        if st != 200 or not isinstance(body, dict):
+            _send_json(h, st if st != 200 else 400, {'error': 'Invalid JSON'})
+            return True, user, st
         ws = _ensure_ws(gw, user)
-        chat = _save_chat(ws, _new_chat())
+        title = str(body.get('title') or '').strip()[:52] or 'New chat'
+        chat = _save_chat(ws, _new_chat(title=title))
+        ws.select_session(chat['id'])
         _send_json(h, 200, {'chat': chat})
+        return True, user, 200
+
+    if path == '/app/pin' and h.command == 'POST':
+        body, st = _read_json_body(h, max_bytes=50_000)
+        if st != 200 or not isinstance(body, dict):
+            _send_json(h, st if st != 200 else 400, {'error': 'Invalid JSON'})
+            return True, user, st
+        ws = _ensure_ws(gw, user)
+        cid = body.get('chat_id')
+        if not _valid_chat_id(cid):
+            _send_json(h, 400, {'error': 'Valid chat_id required'})
+            return True, user, 400
+        ds = str(body.get('dataset') or '')
+        act = body.get('action')
+        try:
+            ws.select_session(cid)
+            if act == 'pin':
+                if not ws.approved(ds):
+                    _send_json(h, 400, {'error': 'Dataset is not approved yet'})
+                    return True, user, 400
+                pinned = ws.pin_dataset(ds, sid=cid) or []
+            elif act == 'unpin':
+                pinned = ws.unpin_dataset(ds, sid=cid) or []
+            elif act == 'archive':
+                ws.archive_dataset(ds, True)
+                pinned = ws.pinned_datasets(cid) or []
+            else:
+                _send_json(h, 400, {'error': 'Unknown action'})
+                return True, user, 400
+        except KeyError:
+            _send_json(h, 404, {'error': 'Unknown dataset'})
+            return True, user, 404
+        _send_json(h, 200, {'ok': True, 'pinned': pinned})
         return True, user, 200
 
     if path.startswith('/app/chats/') and path.count('/') == 3:
@@ -765,6 +1309,7 @@ def handle(gw, h, path):
             _send_json(h, 200, {'chat': chat})
             return True, user, 200
         if h.command == 'DELETE':
+            _drain_small_body(h)
             _delete_chat(ws, cid)
             _send_json(h, 200, {'ok': True})
             return True, user, 200
@@ -782,6 +1327,32 @@ def handle(gw, h, path):
         _send_json(h, 200, {'ok': True})
         return True, user, 200
 
+    if path == '/app/raw-file' and h.command == 'POST':
+        n = int(h.headers.get('Content-Length', '0') or 0)
+        if not 0 < n <= 20 * 1024 * 1024:
+            _send_json(h, 413, {'error': 'File must be between 1 byte and 20 MB'})
+            return True, user, 413
+        fname = unquote(h.headers.get('X-IO-Filename', 'file.xlsx'))
+        if not re.search(r'\.(xlsx|xlsm|csv)$', fname, re.I):
+            _send_json(h, 415, {'error': 'Only .xlsx, .xlsm, or .csv files are supported'})
+            return True, user, 415
+        cid = h.headers.get('X-IO-Chat', '')
+        ws = _ensure_ws(gw, user)
+        chat = _load_chat(ws, cid) if _valid_chat_id(cid) else None
+        if chat is None:
+            chat = _new_chat(title=Path(fname).stem[:52])
+        raw_bytes = h.rfile.read(n)
+        try:
+            parsed = _parse_raw_spreadsheet(fname, raw_bytes)
+        except Exception:
+            _send_json(h, 422, {'error': 'Could not read spreadsheet'})
+            return True, user, 422
+        chat['raw_files'] = [parsed]
+        _save_chat(ws, chat)
+        _send_json(h, 200, {'ok': True, 'chat_id': chat['id'], 'file': parsed['name'],
+                            'sheets': parsed['sheets'], 'rows': parsed['rows'], 'truncated': parsed['truncated']})
+        return True, user, 200
+
     if path == '/app/chat' and h.command == 'POST':
         _handle_chat(gw, h, who, key, req_base)
         return True, user, 'chat'
@@ -797,8 +1368,8 @@ WEB_HTML = r"""<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Idli IO</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23212329'/%3E%3Cpath d='M16 5l9 3.5v6.5c0 5.5-3.8 9.8-9 12-5.2-2.2-9-6.5-9-12V8.5L16 5z' fill='none' stroke='%23e2a05f' stroke-width='2.4'/%3E%3C/svg%3E">
+<title>IO</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23212329'/%3E%3Crect x='6' y='6' width='20' height='20' rx='3.5' fill='none' stroke='%23e2a05f' stroke-width='2.4'/%3E%3Ccircle cx='16' cy='16' r='5' fill='none' stroke='%23e2a05f' stroke-width='2.4'/%3E%3C/svg%3E">
 <style>
 :root {
   --bg: #212329;
@@ -840,41 +1411,48 @@ button, input, textarea, select { font: inherit; color: inherit; }
 a { color: var(--accent); }
 .hidden { display: none !important; }
 
-/* Login View */
-#login-view {
+/* Login & Email Views */
+#login-view, #email-view {
   min-height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center;
-  padding: 28px; position: relative;
+  padding: 24px; position: relative;
 }
-.login-theme { position: absolute; top: 20px; right: 20px; }
+#email-input {
+  width: 100%; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line);
+  background: var(--bg); color: var(--ink); outline: none;
+}
+#email-input:focus { border-color: var(--accent); }
+#email-err { margin: 0; color: var(--accent); font-size: 12.5px; min-height: 16px; }
+.login-theme { position: absolute; top: 18px; right: 18px; }
 .login-card {
-  width: 100%; max-width: 440px; background: var(--surface); border: 1px solid var(--line);
-  border-radius: 18px; padding: 30px; box-shadow: var(--shadow);
+  width: 100%; max-width: 360px; background: var(--surface); border: 1px solid var(--line);
+  border-radius: 18px; padding: 24px; box-shadow: var(--shadow);
+  display: flex; flex-direction: column; gap: 18px;
 }
-.brand { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 16px; letter-spacing: -0.01em; }
+.brand { display: flex; align-items: center; gap: 9px; font-weight: 600; font-size: 15.5px; letter-spacing: -0.01em; }
 .brand-mark {
-  width: 28px; height: 28px; border-radius: 8px; background: var(--accent-soft); border: 1px solid var(--accent);
+  width: 26px; height: 26px; border-radius: 7px; background: var(--accent-soft); border: 1px solid var(--accent);
   display: inline-flex; align-items: center; justify-content: center; color: var(--accent); flex-shrink: 0;
 }
-.login-card h1 { font-size: 20px; font-weight: 600; margin: 18px 0 6px; letter-spacing: -0.01em; }
-.login-card .sub { color: var(--muted); margin: 0 0 20px; font-size: 13.5px; }
 #key-drop {
   display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center;
-  min-height: 152px; padding: 22px; border: 1.5px dashed var(--line); border-radius: 14px;
-  background: var(--bg); cursor: pointer; transition: border-color .15s, background .15s;
+  min-height: 148px; padding: 22px 18px; border: 1.5px dashed var(--accent); border-radius: 14px;
+  background: var(--accent-soft); cursor: pointer; transition: filter .15s, background .15s;
 }
-#key-drop:hover, #key-drop.over { border-color: var(--accent); background: var(--accent-soft); }
-#key-drop b { font-size: 14.5px; font-weight: 600; margin-bottom: 4px; }
+#key-drop:hover, #key-drop.over { filter: brightness(1.08); }
+#key-drop b { font-size: 14.5px; font-weight: 600; margin-bottom: 4px; color: var(--ink); }
 #key-drop span { font-size: 12.5px; color: var(--muted); }
-.key-alt { margin-top: 16px; }
-.key-alt summary { font-size: 12.5px; color: var(--muted); cursor: pointer; list-style: none; }
+.key-alt { margin: 0; }
+.key-alt summary { font-size: 12px; color: var(--muted); cursor: pointer; list-style: none; text-align: center; }
 .key-alt summary::-webkit-details-marker { display: none; }
+.key-alt summary:hover { color: var(--ink); }
 .key-row { display: flex; gap: 8px; margin-top: 10px; }
 .key-row input {
-  flex: 1; background: var(--bg); border: 1px solid var(--line); border-radius: 10px;
+  flex: 1; min-width: 0; background: var(--bg); border: 1px solid var(--line); border-radius: 10px;
   padding: 8px 11px; font-family: var(--mono); font-size: 12.5px;
 }
 .key-row input:focus { outline: none; border-color: var(--accent); }
-#login-err { color: var(--bad); font-size: 13px; margin: 12px 0 0; min-height: 18px; }
+#login-err { color: var(--bad); font-size: 12.5px; margin: 0; text-align: center; }
+#login-err:empty { display: none; }
 
 /* Buttons */
 .btn {
@@ -925,6 +1503,14 @@ a { color: var(--accent); }
   font-size: 10.5px; font-weight: 600; color: var(--accent); background: var(--accent-soft);
   padding: 1px 6px; border-radius: 5px;
 }
+.cbadge.in { color: var(--ok); background: var(--ok-soft); }
+.cact-row { display: flex; justify-content: flex-end; gap: 6px; margin-top: 4px; }
+.cact-btn {
+  background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 2px 7px;
+  font-size: 11px; cursor: pointer; color: var(--muted);
+}
+.cact-btn:hover { border-color: var(--accent); color: var(--ink); }
+.cact-btn.on { border-color: var(--ok); color: var(--ok); }
 .cmeta { font-size: 11.5px; color: var(--muted); }
 .cname { font-size: 13px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cdrawer {
@@ -994,6 +1580,7 @@ a { color: var(--accent); }
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; max-width: 280px;
 }
 .pill.ok { color: var(--ok); border-color: rgba(108, 194, 142, 0.35); background: var(--ok-soft); flex-shrink: 0; }
+.pill.warn { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); flex-shrink: 0; }
 .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; flex-shrink: 0; }
 #model-sel {
   background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 4px 8px;
@@ -1169,52 +1756,77 @@ a { color: var(--accent); }
   box-shadow: var(--shadow);
 }
 
+#menu-btn { display: none; }
+#rail-scrim { display: none; position: fixed; inset: 0; z-index: 60; background: rgba(0, 0, 0, 0.55); }
 @media (max-width: 900px) {
-  #rail { width: 224px; }
+  #rail { width: 232px; }
   #mini-pane { position: fixed; inset: 0; width: 100%; max-width: none; z-index: 80; }
 }
-@media (max-width: 680px) {
-  #rail { display: none; }
+@media (max-width: 760px) {
+  #menu-btn { display: inline-flex; }
+  #rail {
+    position: fixed; top: 0; left: 0; bottom: 0; z-index: 70; width: 274px;
+    transform: translateX(-100%); transition: transform .18s ease;
+  }
+  #rail.open { transform: translateX(0); box-shadow: var(--shadow); }
+  #rail-scrim.open { display: block; }
+  .composer-wrap { padding: 8px 12px 14px; }
+  #thread { padding: 18px 14px 12px; }
 }
 </style>
 </head>
 <body>
 
 <div id="login-view">
-  <button type="button" class="btn sm login-theme" id="theme-login">Light mode</button>
+  <button type="button" class="btn ghost sm login-theme" id="theme-login">Light</button>
   <div class="login-card">
     <div class="brand">
       <span class="brand-mark" aria-hidden="true">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><circle cx="12" cy="12" r="6"/></svg>
       </span>
-      <span>Idli IO</span>
+      <span>IO</span>
     </div>
-    <h1>Drop your IO config file to start</h1>
-    <p class="sub">Your spreadsheets stay masked on IO before reaching any outside model.</p>
     <label id="key-drop">
-      <b>Drop io-&lt;name&gt;.json here</b>
-      <span>or click to choose the file from your invite</span>
+      <b>Drop io-&lt;name&gt;.json</b>
+      <span>or click to choose</span>
       <input id="key-file" type="file" accept=".json,application/json" style="display:none">
     </label>
     <details class="key-alt">
-      <summary>Or paste your IO key</summary>
+      <summary>Paste key</summary>
       <div class="key-row">
         <input id="key-input" type="password" placeholder="io_..." autocomplete="off">
-        <button type="button" class="btn primary" id="key-submit">Continue</button>
+        <button type="button" class="btn primary sm" id="key-submit">Go</button>
       </div>
     </details>
     <p id="login-err"></p>
   </div>
 </div>
 
+<div id="email-view" class="hidden">
+  <div class="login-card">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><circle cx="12" cy="12" r="6"/></svg>
+      </span>
+      <span>IO</span>
+    </div>
+    <p style="margin:0;color:var(--muted);font-size:13px">Your ID: <b id="email-user" style="color:var(--ink)"></b></p>
+    <input id="email-input" type="email" placeholder="Enter your email to continue" autocomplete="email">
+    <button type="button" class="btn primary" id="email-submit" style="width:100%;justify-content:center">Continue</button>
+    <p id="email-err"></p>
+    <button type="button" class="btn ghost sm" id="email-use-key" style="align-self:center">Have a key file? Sign in</button>
+  </div>
+</div>
+
 <div id="app-view" class="hidden">
+  <div id="rail-scrim"></div>
   <aside id="rail">
     <div class="rail-top">
       <div class="brand">
         <span class="brand-mark" aria-hidden="true">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><circle cx="12" cy="12" r="6"/></svg>
         </span>
-        <span>Idli IO</span>
+        <span>IO</span>
       </div>
       <button type="button" class="btn sm" id="new-chat">+ New</button>
     </div>
@@ -1222,8 +1834,8 @@ a { color: var(--accent); }
     <div class="rail-scroll">
       <div>
         <div class="sec-head">
-          <span>Already tokenized</span>
-          <button type="button" id="add-file-btn">+ Add file</button>
+          <span>Files</span>
+          <button type="button" id="add-file-btn">+ Add</button>
         </div>
         <div id="upload-bar" class="hidden">
           <div id="ustep">Uploading...</div>
@@ -1233,12 +1845,12 @@ a { color: var(--accent); }
       </div>
 
       <div>
-        <div class="sec-head"><span>Recent chats</span></div>
+        <div class="sec-head"><span>Chats</span></div>
         <div id="chat-list" class="nav-list"></div>
       </div>
 
       <div>
-        <div class="sec-head"><span>Saved dashboards</span></div>
+        <div class="sec-head"><span>Dashboards</span></div>
         <div id="mini-list" class="nav-list"></div>
       </div>
     </div>
@@ -1252,13 +1864,14 @@ a { color: var(--accent); }
       </div>
       <div>
         <div class="budget-meta">
-          <span>Budget</span>
-          <span id="budget-text">$0.00 / $5.00</span>
+          <span>Usage</span>
+          <span id="budget-text">0%</span>
         </div>
         <div class="btrack"><div id="bfill"></div></div>
       </div>
+      <a class="btn sm" id="dl-keys" href="#" style="justify-content:center" download>Download keys</a>
       <div class="foot-actions">
-        <button type="button" class="btn sm" id="theme-btn">Light mode</button>
+        <button type="button" class="btn sm" id="theme-btn">Light</button>
         <button type="button" class="btn ghost sm" id="logout-btn">Sign out</button>
       </div>
     </div>
@@ -1268,8 +1881,9 @@ a { color: var(--accent); }
     <section id="chat-pane">
       <header class="topbar">
         <div class="top-left">
-          <span class="pill" id="scope-pill">No file shared yet</span>
-          <span class="pill ok"><span class="dot"></span>Shield active</span>
+          <button type="button" class="btn ghost sm" id="menu-btn" aria-label="Menu">=</button>
+          <span class="pill" id="scope-pill">No file</span>
+          <span class="pill warn" id="mode-pill"><span class="dot"></span>Unmasked</span>
         </div>
         <div class="top-right">
           <select id="model-sel" aria-label="Model"></select>
@@ -1280,8 +1894,8 @@ a { color: var(--accent); }
 
       <div class="composer-wrap">
         <div class="composer" id="composer">
-          <button type="button" class="icon-btn" id="attach-btn" title="Add Excel or CSV spreadsheet">+</button>
-          <textarea id="msg-input" rows="1" placeholder="Ask about your data, or drop a spreadsheet..."></textarea>
+          <button type="button" class="icon-btn" id="attach-btn" title="Add spreadsheet">+</button>
+          <textarea id="msg-input" rows="1" placeholder="Ask or drop a spreadsheet..."></textarea>
           <button type="button" id="send-btn">Send</button>
         </div>
       </div>
@@ -1350,7 +1964,7 @@ function applyTheme(t) {
   if (light) document.documentElement.setAttribute('data-theme', 'light');
   else document.documentElement.removeAttribute('data-theme');
   localStorage.setItem('io_theme', light ? 'light' : 'dark');
-  const label = light ? 'Dark mode' : 'Light mode';
+  const label = light ? 'Dark' : 'Light';
   $('theme-btn').textContent = label;
   $('theme-login').textContent = label;
 }
@@ -1358,6 +1972,9 @@ applyTheme(localStorage.getItem('io_theme') || 'dark');
 const toggleTheme = () => applyTheme(document.documentElement.getAttribute('data-theme') === 'light' ? 'dark' : 'light');
 $('theme-btn').onclick = toggleTheme;
 $('theme-login').onclick = toggleTheme;
+const closeRail = () => { $('rail').classList.remove('open'); $('rail-scrim').classList.remove('open'); };
+$('menu-btn').onclick = () => { $('rail').classList.toggle('open'); $('rail-scrim').classList.toggle('open'); };
+$('rail-scrim').onclick = closeRail;
 
 /* Auth */
 async function api(path, opts = {}) {
@@ -1409,48 +2026,101 @@ $('logout-btn').onclick = async () => {
   STATE = null; ACTIVE_CHAT = null;
   closeMini();
   $('app-view').classList.add('hidden');
+  $('email-view').classList.add('hidden');
   $('login-view').classList.remove('hidden');
   $('key-input').value = '';
 };
 
+async function submitEmail() {
+  $('email-err').textContent = '';
+  const email = $('email-input').value.trim();
+  const r = await api('/email', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({email})
+  });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    $('email-err').textContent = j.error || 'Enter a valid email address.';
+    return;
+  }
+  await loadState();
+}
+$('email-submit').onclick = submitEmail;
+$('email-input').onkeydown = e => { if (e.key === 'Enter') submitEmail(); };
+$('email-use-key').onclick = async () => {
+  await api('/logout', {method: 'POST'});
+  STATE = null; ACTIVE_CHAT = null;
+  $('email-view').classList.add('hidden');
+  $('login-view').classList.remove('hidden');
+};
+
 /* State loading */
-async function loadState(chatId) {
+async function loadState(chatId, opts = {}) {
+  const keepThread = !!opts.keepThread;
   const qs = chatId ? '?chat=' + encodeURIComponent(chatId) : '';
   const r = await api('/state' + qs);
   if (r.status === 401) {
     $('app-view').classList.add('hidden');
+    $('email-view').classList.add('hidden');
     $('login-view').classList.remove('hidden');
     return;
   }
   if (!r.ok) return;
   STATE = await r.json();
-  if (chatId && STATE.chat) ACTIVE_CHAT = STATE.chat;
-  else if (!ACTIVE_CHAT && STATE.chats.length) {
-    const r2 = await api('/chats/' + encodeURIComponent(STATE.chats[0].id));
-    if (r2.ok) ACTIVE_CHAT = (await r2.json()).chat;
+  if (STATE.needs_email) {
+    $('login-view').classList.add('hidden');
+    $('app-view').classList.add('hidden');
+    $('email-user').textContent = STATE.user;
+    $('email-view').classList.remove('hidden');
+    $('email-input').focus();
+    return;
+  }
+  if (!keepThread) {
+    if (chatId && STATE.chat) ACTIVE_CHAT = STATE.chat;
+    else if (!ACTIVE_CHAT && STATE.chats.length) {
+      const r2 = await api('/chats/' + encodeURIComponent(STATE.chats[0].id));
+      if (r2.ok) ACTIVE_CHAT = (await r2.json()).chat;
+    }
   }
   $('login-view').classList.add('hidden');
+  $('email-view').classList.add('hidden');
   $('app-view').classList.remove('hidden');
-  renderAll();
+  renderAll({keepThread});
 }
 
-function renderAll() {
+function renderAll(opts = {}) {
   if (!STATE) return;
   $('u-name').textContent = STATE.user;
   $('u-avatar').textContent = (STATE.user[0] || '?').toUpperCase();
+  const dl = $('dl-keys');
+  if (dl) { dl.href = APP + '/keys'; dl.download = 'io-' + STATE.user + '.json'; }
   renderBudget(STATE.spent_usd, STATE.budget_usd);
   renderModels();
   renderScope();
   renderCollections();
   renderChats();
   renderMinis();
-  renderThread();
+  if (!opts.keepThread) renderThread();
 }
 
 function renderBudget(spent, limit) {
   const pct = limit > 0 ? Math.min(100, Math.round((spent / limit) * 100)) : 0;
-  $('budget-text').textContent = '$' + Number(spent).toFixed(2) + ' / $' + Number(limit).toFixed(2);
+  $('budget-text').textContent = pct + '%';
   $('bfill').style.width = pct + '%';
+}
+
+function isRawMode() {
+  const sel = $('model-sel');
+  const m = (STATE && STATE.models || []).find(x => x.id === sel.value);
+  return !!(m && m.raw);
+}
+
+function renderModeBadge() {
+  const pill = $('mode-pill');
+  const raw = isRawMode();
+  pill.className = raw ? 'pill warn' : 'pill ok';
+  pill.innerHTML = raw ? '<span class="dot"></span>Unmasked' : '<span class="dot"></span>Masked';
 }
 
 function renderModels() {
@@ -1458,24 +2128,64 @@ function renderModels() {
   const cur = sel.value || localStorage.getItem('io_model') || (STATE.models[0] && STATE.models[0].id) || '';
   sel.innerHTML = (STATE.models || []).map(m => `<option value="${esc(m.id)}">${esc(m.display_name)}</option>`).join('');
   if ([...sel.options].some(o => o.value === cur)) sel.value = cur;
-  sel.onchange = () => localStorage.setItem('io_model', sel.value);
+  sel.onchange = () => {
+    localStorage.setItem('io_model', sel.value);
+    renderModeBadge();
+    renderScope();
+    renderCollections();
+    renderThread();
+  };
+  renderModeBadge();
 }
 
 function renderScope() {
   const el = $('scope-pill');
+  if (isRawMode()) {
+    const rf = (ACTIVE_CHAT && ACTIVE_CHAT.raw_files) || [];
+    el.textContent = rf.length ? rf[0].name : 'No file';
+    return;
+  }
   const sc = STATE.active_scope || [];
   if (!sc.length) {
-    const total = (STATE.collections || []).reduce((a, c) => a + c.files.length, 0);
-    el.textContent = total ? `${total} file${total > 1 ? 's' : ''} ready` : 'No file shared yet';
+    el.textContent = 'No file';
   } else if (sc.length === 1) {
-    el.textContent = 'Scope: ' + sc[0].file;
+    el.textContent = sc[0].file;
   } else {
-    el.textContent = `Scope: ${sc[0].file} + ${sc.length - 1} more`;
+    el.textContent = `${sc[0].file} + ${sc.length - 1}`;
   }
+}
+
+async function ensureActiveChat() {
+  if (ACTIVE_CHAT && ACTIVE_CHAT.id) return ACTIVE_CHAT.id;
+  const r = await api('/chats', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
+  if (!r.ok) return null;
+  const j = await r.json();
+  ACTIVE_CHAT = j.chat;
+  return ACTIVE_CHAT.id;
+}
+
+async function togglePin(ds, action) {
+  const cid = await ensureActiveChat();
+  if (!cid) return;
+  const r = await api('/pin', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({chat_id: cid, dataset: ds, action})
+  });
+  if (!r.ok) { toast('Could not update chat files'); return; }
+  toast(action === 'pin' ? 'Added to this chat' : 'Removed from this chat');
+  await loadState(cid, {keepThread: BUSY});
 }
 
 function renderCollections() {
   const list = $('col-list');
+  if (isRawMode()) {
+    const rf = (ACTIVE_CHAT && ACTIVE_CHAT.raw_files) || [];
+    list.innerHTML = rf.length
+      ? `<div class="cwrap"><div class="cstack"><div class="ccard"><div class="ccard-top"><span class="cbadge">Unmasked</span><span class="cmeta">${rf[0].rows} rows</span></div><div class="cname" title="${esc(rf[0].name)}">${esc(rf[0].name)}</div></div></div></div>`
+      : '<div class="empty-hint">Unmasked mode: drop a sample file (your masked files stay private).</div>';
+    return;
+  }
   const cols = STATE.collections || [];
   if (!cols.length) {
     list.innerHTML = '<div class="empty-hint">Drop an Excel or CSV file to review and mask columns.</div>';
@@ -1484,7 +2194,8 @@ function renderCollections() {
   list.innerHTML = cols.map((c, i) => {
     const n = c.files.length, first = c.files[0];
     const ext = (first.file.split('.').pop() || 'XLSX').toUpperCase().slice(0, 4);
-    const badge = n > 1 ? `${n} files` : ext;
+    const badge = c.pinned ? 'In this chat' : (n > 1 ? `${n} files` : ext);
+    const bcls = c.pinned ? 'cbadge in' : 'cbadge';
     const meta = n > 1 ? `+ ${n - 1} more` : `${first.hidden} hidden`;
     const open = OPEN_COL === i;
     let drawer = '';
@@ -1493,14 +2204,24 @@ function renderCollections() {
         `<button type="button" class="cdrawer-item" data-url="${esc(f.url)}" data-name="${esc(f.file)}"><span class="cname">${esc(f.file)}</span><span class="cmeta">${f.hidden} hidden</span></button>`
       ).join('') + `</div>`;
     }
+    const pinCls = c.pinned ? 'cact-btn on' : 'cact-btn';
+    const pinLbl = c.pinned ? 'Remove' : 'Use in chat';
+    const pinAct = c.pinned ? 'unpin' : 'pin';
     return `<div class="cwrap${n > 1 ? ' multi' : ''}${open ? ' open' : ''}">
-      <div class="cstack"><button type="button" class="ccard" data-ci="${i}">
-        <div class="ccard-top"><span class="cbadge">${esc(badge)}</span><span class="cmeta">${esc(meta)}</span></div>
+      <div class="cstack"><div class="ccard" data-ci="${i}">
+        <div class="ccard-top"><span class="${bcls}">${esc(badge)}</span><span class="cmeta">${esc(meta)}</span></div>
         <div class="cname" title="${esc(first.file)}">${esc(first.file)}</div>
-      </button></div>${drawer}</div>`;
+        <div class="cact-row">
+          <button type="button" class="${pinCls}" data-pin="${esc(first.dataset)}" data-act="${pinAct}">${pinLbl}</button>
+        </div>
+      </div></div>${drawer}</div>`;
   }).join('');
 
-  list.querySelectorAll('button.ccard').forEach(b => b.onclick = () => {
+  list.querySelectorAll('button[data-pin]').forEach(b => b.onclick = e => {
+    e.stopPropagation();
+    togglePin(b.dataset.pin, b.dataset.act);
+  });
+  list.querySelectorAll('.ccard').forEach(b => b.onclick = () => {
     const ci = +b.dataset.ci, col = cols[ci];
     if (col.files.length === 1) {
       openReviewModal([{url: col.files[0].url, name: col.files[0].file}]);
@@ -1555,10 +2276,13 @@ function renderMinis() {
   list.querySelectorAll('[data-mi]').forEach(b => b.onclick = () => openMini(minis[+b.dataset.mi]));
 }
 
-$('new-chat').onclick = () => {
-  ACTIVE_CHAT = {id: null, title: 'New chat', messages: []};
-  renderChats();
-  renderThread();
+$('new-chat').onclick = async () => {
+  const r = await api('/chats', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
+  if (r.ok) {
+    const j = await r.json();
+    ACTIVE_CHAT = j.chat;
+    await loadState(ACTIVE_CHAT.id);
+  }
   $('msg-input').focus();
 };
 
@@ -1576,7 +2300,7 @@ function showNextReview() {
   if (!REVIEW_QUEUE.length) {
     $('review-modal').classList.add('hidden');
     $('review-frame').src = 'about:blank';
-    loadState(ACTIVE_CHAT && ACTIVE_CHAT.id);
+    loadState(ACTIVE_CHAT && ACTIVE_CHAT.id, {keepThread: BUSY});
     return;
   }
   const item = REVIEW_QUEUE.shift();
@@ -1634,6 +2358,28 @@ async function uploadSheets(all) {
     toast('Only .xlsx, .xlsm, or .csv spreadsheets are supported');
     return;
   }
+  const cid = await ensureActiveChat();
+  if (isRawMode()) {
+    const f = files[0];
+    if (f.size > 20 * 1024 * 1024) { toast('File larger than 20 MB'); return; }
+    const bar = $('upload-bar'), step = $('ustep'), fill = $('ufill');
+    bar.classList.remove('hidden'); step.textContent = `Attaching ${f.name} (unmasked)...`; fill.style.width = '50%';
+    try {
+      const r = await api('/raw-file', {
+        method: 'POST',
+        headers: {'X-IO-Filename': encodeURIComponent(f.name), 'X-IO-Chat': cid || ''},
+        body: f
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) { toast(j.error || 'Could not attach file'); }
+      else { toast(`Attached ${j.file} (unmasked)`); await loadState(j.chat_id, {keepThread: BUSY}); }
+    } finally {
+      bar.classList.add('hidden'); fill.style.width = '0%';
+    }
+    return;
+  }
+  const baseDrop = STATE.drop_url.replace(/&s=[^&]*/g, '');
+  const dropUrl = cid ? baseDrop + '&s=' + encodeURIComponent(cid) : baseDrop;
   const bar = $('upload-bar'), step = $('ustep'), fill = $('ufill');
   bar.classList.remove('hidden');
   const batch = 'col-' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
@@ -1649,7 +2395,7 @@ async function uploadSheets(all) {
     try {
       const res = await new Promise((ok, no) => {
         const x = new XMLHttpRequest();
-        x.open('POST', STATE.drop_url);
+        x.open('POST', dropUrl);
         x.setRequestHeader('X-IO-Filename', encodeURIComponent(f.name));
         x.setRequestHeader('X-IO-Collection', batch);
         x.upload.onprogress = ev => {
@@ -1671,7 +2417,7 @@ async function uploadSheets(all) {
   bar.classList.add('hidden');
   fill.style.width = '0%';
   if (toReview.length) openReviewModal(toReview);
-  else await loadState(ACTIVE_CHAT && ACTIVE_CHAT.id);
+  else await loadState(ACTIVE_CHAT && ACTIVE_CHAT.id, {keepThread: BUSY});
 }
 
 /* Global drag-and-drop for spreadsheets when signed in */
@@ -1796,19 +2542,25 @@ function renderThread() {
   const inner = $('thread-inner');
   const msgs = (ACTIVE_CHAT && ACTIVE_CHAT.messages) || [];
   if (!msgs.length) {
-    const hasFiles = STATE && STATE.collections && STATE.collections.length > 0;
-    const chips = hasFiles
-      ? ['Summarize my shared spreadsheets', 'Check totals and missing values', 'Build a live dashboard from my data']
-      : ['How does IO protect my spreadsheets?'];
-    inner.innerHTML = `<div class="empty-chat">
-      <h2>Ask privately about your spreadsheets</h2>
-      <p>${hasFiles ? 'Your columns stay masked with codes before anything reaches the model.' : 'Drop an Excel or CSV file anywhere to choose which columns to hide first.'}</p>
-      <div class="chips">${chips.map(c => `<button type="button" class="chip">${esc(c)}</button>`).join('')}</div>
-    </div>`;
-    inner.querySelectorAll('.chip').forEach(b => b.onclick = () => {
-      $('msg-input').value = b.textContent;
-      sendMessage();
-    });
+    const hasRaw = isRawMode() && ACTIVE_CHAT && ACTIVE_CHAT.raw_files && ACTIVE_CHAT.raw_files.length > 0;
+    const pinned = !isRawMode() && STATE && STATE.active_scope && STATE.active_scope.length > 0;
+    if (pinned || hasRaw) {
+      const chips = ['Summarize this data', 'Check anomalies', 'Build a dashboard'];
+      inner.innerHTML = `<div class="empty-chat">
+        <h2>Ask about your data</h2>
+        <div class="chips">${chips.map(c => `<button type="button" class="chip">${esc(c)}</button>`).join('')}</div>
+      </div>`;
+      inner.querySelectorAll('.chip').forEach(b => b.onclick = () => {
+        $('msg-input').value = b.textContent;
+        sendMessage();
+      });
+    } else {
+      inner.innerHTML = `<div class="empty-chat">
+        <h2>Ask about your data</h2>
+        <div class="chips"><button type="button" class="btn primary" id="empty-add">+ Add spreadsheet</button></div>
+      </div>`;
+      $('empty-add').onclick = () => $('sheet-input').click();
+    }
     return;
   }
   inner.innerHTML = '';

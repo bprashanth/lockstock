@@ -435,13 +435,16 @@ class Transformer:
 class StreamRestorer:
     """Hold a possible code tail, including a complete code that could gain digits."""
     tail = re.compile(r'[A-Z][A-Z_]{0,24}(?:\\_)?\d*$')
+    url_tail = re.compile(r'(?:https?://[^\s<>"\')\]*]*|https?:/?|https?|htt|ht|h)$', re.I)
 
-    def __init__(self, vault, escaped=False):
-        self.vault, self.escaped = vault, escaped
+    def __init__(self, vault, escaped=False, pre_restore=None):
+        self.vault, self.escaped, self.pre_restore = vault, escaped, pre_restore
         self.held = ''
         self.previous = ''
 
     def restore(self, text):
+        if self.pre_restore and text:
+            text = self.pre_restore(text)
         def sub(m):
             real = self.vault.display.get(m.group().replace('\\_', '_'))
             if real is None:
@@ -460,6 +463,13 @@ class StreamRestorer:
             tail = match.group().replace('\\_', '_')
             if boundary and any(code.startswith(tail) for code in self.vault.display):
                 cut = pos
+        if self.pre_restore:
+            um = self.url_tail.search(text)
+            if um and (len(text) - um.start()) < 240:
+                pos = um.start()
+                preceding = text[:pos] if pos else self.previous
+                if not preceding or not re.match(r'\w', preceding[-1]) or preceding.endswith(('\\n', '\\t', '\\r')):
+                    cut = min(cut, pos)
         out, self.held = text[:cut], text[cut:]
         # Keep the original boundary when a new chunk starts inside an ordinary word.
         prefix = self.previous[-2:] if self.previous else ''
@@ -474,12 +484,13 @@ class StreamRestorer:
 
 
 class SSE:
-    def __init__(self, vault, on_text=None, on_tool_use=None):
+    def __init__(self, vault, on_text=None, on_tool_use=None, pre_restore=None):
         self.vault = vault
         self.blocks = {}
         self.code_tools = set()
         self.on_text = on_text
         self.on_tool_use = on_tool_use
+        self.pre_restore = pre_restore
         self._raw_text = {}
         self._shown_text = {}
         self._tool_meta = {}
@@ -524,7 +535,9 @@ class SSE:
                 key = (index, delta['type'])
                 if delta['type'] == 'text_delta' and index in self._raw_text:
                     self._raw_text[index].append(delta[field])
-                restorer = self.blocks.setdefault(key, StreamRestorer(self.vault, field == 'partial_json'))
+                restorer = self.blocks.setdefault(
+                    key, StreamRestorer(self.vault, field == 'partial_json',
+                                        pre_restore=self.pre_restore if field == 'text' else None))
                 delta[field] = restorer.feed(delta[field])
                 if delta['type'] == 'text_delta' and index in self._shown_text and delta[field]:
                     self._shown_text[index].append(delta[field])
@@ -543,6 +556,8 @@ class SSE:
                                                'delta': {'type': key[1], field: text}})
             if index in self._raw_text:
                 raw_s = ''.join(self._raw_text.pop(index))
+                if self.pre_restore and raw_s:
+                    raw_s = self.pre_restore(raw_s)
                 shown_s = ''.join(self._shown_text.pop(index, []))
                 if self.on_text and raw_s:
                     self.on_text(raw_s, shown_s)
@@ -634,7 +649,7 @@ class Proxy:
         if h.command != 'HEAD':
             h.wfile.write(data)
 
-    def handle(self, h):
+    def handle(self, h, sanitize_text=None):
         path = urlsplit(h.path).path
         entry = {'time': dt.datetime.now(dt.timezone.utc).isoformat(), 'path': path,
                  'status': 502, 'masked': 0, 'scanner': 'not used', 'refused': False}
@@ -710,6 +725,10 @@ class Proxy:
             payload = None
             if protected and 'application/json' in content_type:
                 raw_resp = json.loads(response.read())
+                if sanitize_text and isinstance(raw_resp, dict) and isinstance(raw_resp.get('content'), list):
+                    for raw_b in raw_resp['content']:
+                        if isinstance(raw_b, dict) and raw_b.get('type') == 'text' and isinstance(raw_b.get('text'), str):
+                            raw_b['text'] = sanitize_text(raw_b['text'])
                 restored_resp = walk(raw_resp, vault.rehydrate, keys=True)
                 if isinstance(raw_resp, dict) and isinstance(raw_resp.get('content'), list) and isinstance(restored_resp, dict):
                     with self.lock:
@@ -742,7 +761,7 @@ class Proxy:
                 def rec_tool(tid, inp):
                     with self.lock:
                         self.transformer.record_tool_use(tid, inp)
-                chunks = SSE(vault, on_text=rec_text, on_tool_use=rec_tool).stream(response)
+                chunks = SSE(vault, on_text=rec_text, on_tool_use=rec_tool, pre_restore=sanitize_text).stream(response)
             else:
                 chunks = iter(lambda: response.read1(65536), b'')
             for chunk in chunks:
