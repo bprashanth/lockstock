@@ -13,6 +13,8 @@ All experiments use synthetic data only and isolated temporary runtime directori
 - `exp6_minimal_skill_runner.py`: Minimal ~170-line Python `SKILL.md` runner calling Lockstock `/v1/messages` directly with schema validation and zero agent tools (Experiment 6).
 - `exp7_browser_judge_mini.py`: Minimal browser-hosted Judge Approve/Reject mini writing approved updates to `memory.md` (Experiment 7B).
 - `exp8_stt_recorder.py`: Self-signed HTTPS browser audio recorder + DGX GPU `whisper-large-v3-turbo` STT service with chunk retry recovery and workspace transcript saving (Experiment 8).
+- `bench_generate_audio.py`: Generates the 3 benchmark audio corpora (`scripted` via `indic-parler-tts`, `agent_roleplay` improvised by `codex exec` + `claude -p` via Lockstock passthrough, and `human_edacc` real Indian-English speech) plus degraded distant-mic `*_userB.wav` files.
+- `bench_witness_e2e.py`: End-to-end single-user (all 3 corpora) and 2-user sync/conflict/messy-bucket benchmark (`GPU Whisper STT -> /clerk -> /historian -> history.xlsx` via Lockstock `mode=passthrough`), reported in [docs/witness-lab-benchmark-report.md](../../docs/witness-lab-benchmark-report.md).
 - `shots/`: Screenshots captured during live Claude Desktop and Playwright runs.
 
 ## Quick Reproduction

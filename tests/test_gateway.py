@@ -1969,5 +1969,87 @@ class UnsignedThinking(unittest.TestCase):
         self.assertEqual([b['type'] for b in msgs[1]['content']], ['thinking', 'text'])
         self.assertEqual(msgs[2]['content'], [{'type': 'text', 'text': '(thinking)'}])
 
+
+class PassthroughMode(unittest.TestCase):
+    def test_16_passthrough_keeps_names_write_tools_and_strips_deepseek_effort(self):
+        tmp = Path(tempfile.mkdtemp(prefix='lockstock-pt-'))
+        seen = []
+
+        class Upstream(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+            def do_POST(self):
+                n = int(self.headers.get('Content-Length', '0') or 0)
+                body = json.loads(self.rfile.read(n))
+                seen.append({'path': self.path, 'headers': dict(self.headers), 'body': body})
+                out = json.dumps({
+                    'id': 'msg_pt_1', 'type': 'message', 'role': 'assistant', 'model': body['model'],
+                    'content': [{'type': 'text', 'text': 'OK Asha Menon'}],
+                    'stop_reason': 'end_turn', 'usage': {'input_tokens': 12, 'output_tokens': 5},
+                }).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+        up = ThreadingHTTPServer(('127.0.0.1', 0), Upstream)
+        threading.Thread(target=up.serve_forever, daemon=True).start()
+        port = free_port()
+        (tmp / 'or.json').write_text(json.dumps({'api_key': 'sk-upstream-test'}))
+        env = {**os.environ, 'LOCKSTOCK_CONFIG': str(tmp / 'cfg'), 'LOCKSTOCK_DATA': str(tmp / 'data'),
+               'LOCKSTOCK_UPSTREAM_KEY_FILE': str(tmp / 'or.json'),
+               'LOCKSTOCK_UPSTREAM': f'http://127.0.0.1:{up.server_address[1]}',
+               'LOCKSTOCK_PUBLIC_URL': f'http://127.0.0.1:{port}',
+               'LOCKSTOCK_ROUTES': json.dumps({'anthropic/claude-sonnet-5.5': 'deepseek/deepseek-v4.1-flash'})}
+        gwpy = str(ROOT / 'gateway' / 'gateway.py')
+        subprocess.run([PY, '-I', gwpy, 'event-config', 'witness_u', '--mode', 'passthrough', '--out', str(tmp / 'w.json')],
+                       env=env, check=True, capture_output=True)
+        cfg = json.loads((tmp / 'w.json').read_text())
+        self.assertTrue(cfg['isClaudeCodeForDesktopEnabled'])
+        self.assertFalse(cfg['autoModeEnabled'])
+        self.assertNotIn('managedMcpServers', cfg)
+        proc = subprocess.Popen([PY, '-I', gwpy, 'serve', '--port', str(port)], env=env,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            payload = {
+                'model': 'anthropic/claude-sonnet-5.5', 'max_tokens': 64,
+                'output_config': {'effort': 'medium'},
+                'tools': [{'name': 'Write', 'input_schema': {'type': 'object'}},
+                          {'name': 'Edit', 'input_schema': {'type': 'object'}}],
+                'messages': [
+                    {'role': 'user', 'content': 'Update issues.csv for Asha Menon'},
+                    {'role': 'system', 'content': 'sys', 'output_config': {'effort': 'medium'}},
+                ],
+            }
+            for _ in range(50):
+                try:
+                    c = http.client.HTTPConnection('127.0.0.1', port, timeout=15)
+                    c.request('POST', '/v1/messages', body=json.dumps(payload).encode(), headers={
+                        'Authorization': 'Bearer ' + cfg['inferenceGatewayApiKey'],
+                        'Content-Type': 'application/json',
+                        'anthropic-beta': 'claude-code-20250219,per-turn-control-2026-07-01',
+                    })
+                    r = c.getresponse()
+                    raw = r.read()
+                    break
+                except ConnectionRefusedError:
+                    time.sleep(.2)
+            self.assertEqual(r.status, 200)
+            self.assertIn(b'Asha Menon', raw)
+            self.assertEqual(len(seen), 1)
+            sent = seen[0]['body']
+            self.assertEqual(sent['model'], 'deepseek/deepseek-v4.1-flash')
+            self.assertEqual([t['name'] for t in sent['tools']], ['Write', 'Edit'])
+            self.assertIn('Asha Menon', sent['messages'][0]['content'])
+            self.assertNotIn('output_config', sent)
+            self.assertNotIn('output_config', sent['messages'][1])
+            self.assertNotIn('per-turn-control-2026-07-01', seen[0]['headers'].get('anthropic-beta', ''))
+        finally:
+            proc.terminate()
+            proc.wait(5)
+            up.shutdown()
+            shutil.rmtree(tmp, ignore_errors=True)
+
 if __name__ == '__main__':
     unittest.main()

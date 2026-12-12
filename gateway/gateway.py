@@ -10,6 +10,7 @@ Run: .venv/bin/python -I gateway/gateway.py serve --port 8870   (make .venv from
 import argparse
 import datetime as dt
 import hashlib
+import http.client
 import io as _io
 import json
 import os
@@ -17,6 +18,7 @@ import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import secrets
+import ssl
 import sys
 import threading
 import time
@@ -839,7 +841,31 @@ class Gateway:
             ws_sess = self.workspace(user)
             ws_sess.select_session(sid)
             entry['session_id'] = sid[:16]
-        if path in ('/v1/messages', '/v1/messages/count_tokens') and who.get('mode', 'protect') == 'protect':
+        # In passthrough mode (e.g. Witness Lab synthetic/non-masked Code workspaces), skip PII masking,
+        # WITHHELD_TOOLS, and sheet intercepts, while still enforcing IO key auth, budget caps, and DeepSeek routing.
+        # Also strip per-message output_config and beta flags rejected by open-weights upstreams like DeepSeek.
+        is_protect = who.get('mode', 'protect') == 'protect'
+        if not is_protect and str(obj.get('model') or '').startswith('deepseek/'):
+            oc = obj.get('output_config')
+            if isinstance(oc, dict) and 'effort' in oc:
+                oc.pop('effort', None)
+                if not oc:
+                    obj.pop('output_config', None)
+            obj.pop('context_management', None)
+            for m in obj.get('messages') or []:
+                if isinstance(m, dict):
+                    m.pop('output_config', None)
+                    if isinstance(m.get('content'), list):
+                        m['content'] = [b for b in m['content']
+                                        if not (isinstance(b, dict) and b.get('type') == 'configuration_update')]
+            if 'anthropic-beta' in h.headers:
+                parts = [p.strip() for p in h.headers['anthropic-beta'].split(',')
+                         if p.strip() not in ('per-turn-control-2026-07-01', 'mid-conversation-tool-changes-2026-07-01',
+                                              'context-management-2025-06-27')]
+                del h.headers['anthropic-beta']
+                if parts:
+                    h.headers['anthropic-beta'] = ','.join(parts)
+        if path in ('/v1/messages', '/v1/messages/count_tokens') and is_protect:
             if path == '/v1/messages':
                 add_note(obj)
             if isinstance(obj.get('tools'), list):
@@ -897,28 +923,70 @@ class Gateway:
             entry['spelling_note'] = len(used)
             cols = ', '.join(f'"{c}"' for c in used[:4])
             h.wfile = NoteTap(tap, SPELLING_NOTE.format(cols=('column ' if len(used) == 1 else 'columns ') + cols))
-        proxy = self.proxy(user) if who.get('mode', 'protect') == 'protect' else None
+        proxy = self.proxy(user) if is_protect else None
         if proxy is None:
-            raise NotImplementedError('pass-through mode')
-        sanitize_fn = None
-        if path == '/v1/messages':
+            self._forward_passthrough(h, body)
+        else:
+            sanitize_fn = None
+            if path == '/v1/messages':
+                try:
+                    ws_u = self.workspace(user)
+                    s_qs = f'&s={quote(sid)}' if sid else ''
+                    drop_code = ws_u.link_code(f'{PUBLIC_URL}/drop/{user}?t={ws_u.drop_token()}{s_qs}')
+                    sanitize_fn = make_url_sanitizer(PUBLIC_URL, drop_code)
+                except Exception:
+                    sanitize_fn = make_url_sanitizer(PUBLIC_URL, None)
             try:
-                ws_u = self.workspace(user)
-                s_qs = f'&s={quote(sid)}' if sid else ''
-                drop_code = ws_u.link_code(f'{PUBLIC_URL}/drop/{user}?t={ws_u.drop_token()}{s_qs}')
-                sanitize_fn = make_url_sanitizer(PUBLIC_URL, drop_code)
-            except Exception:
-                sanitize_fn = make_url_sanitizer(PUBLIC_URL, None)
-        try:
-            proxy.handle(h, sanitize_text=sanitize_fn)
-        finally:
-            if used:
-                h.wfile.finish()
+                proxy.handle(h, sanitize_text=sanitize_fn)
+            finally:
+                if used:
+                    h.wfile.finish()
         usage = tap.harvest()
         if usage and path == '/v1/messages':
             self.usage.add(user, obj['model'], usage)
         entry.update(status='done', usage=usage, duration_ms=ms())
         self.log(user, entry)
+
+    def _forward_passthrough(self, h, body):
+        """Stream an unmasked request directly to upstream (idli-remote) for passthrough-mode keys."""
+        u = urlsplit(self.upstream)
+        base = u.path.rstrip('/')
+        target_path = base + h.path
+        conn_cls = http.client.HTTPSConnection if u.scheme == 'https' else http.client.HTTPConnection
+        kwargs = {'timeout': 300}
+        if u.scheme == 'https':
+            kwargs['context'] = ssl.create_default_context()
+        conn = conn_cls(u.hostname, u.port or (443 if u.scheme == 'https' else 80), **kwargs)
+        skip = {'host', 'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
+                'te', 'trailers', 'transfer-encoding', 'upgrade', 'accept-encoding'}
+        hdrs = {k: v for k, v in h.headers.items() if k.lower() not in skip}
+        hdrs['Host'] = u.netloc
+        hdrs['Accept-Encoding'] = 'identity'
+        hdrs['Content-Length'] = str(len(body))
+        started = False
+        try:
+            conn.request(h.command, target_path, body=body, headers=hdrs)
+            resp = conn.getresponse()
+            h.send_response(resp.status)
+            for k, v in resp.getheaders():
+                if k.lower() not in skip and k.lower() != 'content-length':
+                    h.send_header(k, v)
+            h.send_header('Connection', 'close')
+            h.end_headers()
+            h.close_connection = True
+            started = True
+            while True:
+                chunk = resp.read1(65536)
+                if not chunk:
+                    break
+                h.wfile.write(chunk)
+                h.wfile.flush()
+        except (OSError, http.client.HTTPException):
+            if not started:
+                self.send(h, 502, {'type': 'error', 'error': {'type': 'api_error',
+                                                              'message': 'Upstream passthrough error'}})
+        finally:
+            conn.close()
 
     def handler(self):
         gw = self
@@ -988,21 +1056,29 @@ def main():
     k = sub.add_parser('issue-key')
     k.add_argument('user')
     k.add_argument('--budget-usd', type=float, default=5.0)
+    k.add_argument('--mode', choices=['protect', 'passthrough'], default='protect')
     k.add_argument('--out', help='write the key to this file (0600) instead of printing it')
     e = sub.add_parser('event-config', help="one person's Claude Desktop config file, to import in the app")
     e.add_argument('user')
     e.add_argument('--budget-usd', type=float, default=5.0)
+    e.add_argument('--mode', choices=['protect', 'passthrough'], default='protect')
     e.add_argument('--out', required=True)
     a = p.parse_args()
     if a.cmd == 'event-config':
-        key, mcp = Keys().issue(a.user, budget_usd=a.budget_usd)
-        write_private(Path(a.out), json.dumps(event_config(key, mcp), indent=2))
-        print('config for', a.user, 'at', PUBLIC_URL, 'written to', a.out,
+        key, mcp = Keys().issue(a.user, mode=a.mode, budget_usd=a.budget_usd)
+        cfg = event_config(key, mcp)
+        if a.mode == 'passthrough':
+            cfg['isClaudeCodeForDesktopEnabled'] = True
+            cfg['autoModeEnabled'] = False
+            cfg['disabledBuiltinTools'] = []
+            cfg.pop('managedMcpServers', None)
+        write_private(Path(a.out), json.dumps(cfg, indent=2))
+        print('config for', a.user, 'at', PUBLIC_URL, f'(mode={a.mode}) written to', a.out,
               '(with the Cloudflare Access token)' if 'inferenceCustomHeaders' in json.loads(Path(a.out).read_text()) else '',
               '(it holds their key: hand it only to them)')
         return
     if a.cmd == 'issue-key':
-        key, _ = Keys().issue(a.user, budget_usd=a.budget_usd)
+        key, _ = Keys().issue(a.user, mode=a.mode, budget_usd=a.budget_usd)
         if a.out:
             write_private(Path(a.out), key)
             print('key written to', a.out)
