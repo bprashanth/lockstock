@@ -111,4 +111,28 @@ Measured across the entire clean benchmark run (all 3 single-user corpora + the 
 1. **The "jugaad" baseline works end-to-end today:** Lockstock `mode=passthrough` + Claude Desktop Code (`claude -p` / Code tab) + DGX GPU Whisper + synced shared folder + Excel output handles real audio, messy student buckets, and Drive sync conflicts cleanly for pennies.
 2. **Simple reliability upgrade for real classes:** Pass a short per-team glossary / `initial_prompt` (project name, vendor names, attendee names) into Whisper STT to avoid phonetic proper-noun drift (`SunGrid -> Sundariv`, `check dam -> Czech dam`).
 3. **Avoid writing `history.xlsx` simultaneously from two laptops:** Have all students write append-only per-user files (`transcripts/<date>_<user>.txt`, `summaries/<date>_<user>.md`), and let only the designated Judge/Historian apply updates to `history.xlsx` (binary `.xlsx` conflicts cannot be text-merged the way `.md` conflicts can).
-4. **Tracked next evaluation:** Test **Meetily** (and compare against a lightweight Silo Whisper browser recorder / modified Yogurt) for Windows + Mac meeting audio capture (Zoom + in-person mic) writing directly into the synced folder without downloading a local summarizer LLM.
+4. **Tracked next evaluation:** Test **Meetily** (and compare against a lightweight Silo Parakeet/Whisper recorder or modified Yogurt) for Windows + Mac meeting audio capture (Zoom + in-person mic) writing directly into the synced folder without downloading a local summarizer LLM.
+
+---
+
+## 7. Follow-Up Verification: Parakeet v3 vs Whisper on 180 Real EDACC Clips + Simplified v2 Flow
+
+After reviewing the initial TTS audio via the Tailscale UI, we ran a second verification using **all 180 real Indian-English EDACC human clips** (`60 clean + 60 gsm + 60 farm_phone`) via [bench_parakeet_edacc.py](../../experiments/witness-lab/bench_parakeet_edacc.py) and tested the simplified 2-skill Witness v2 loop via [bench_v2_reconciler_historian.py](../../experiments/witness-lab/bench_v2_reconciler_historian.py):
+
+### 180-Clip Real Human EDACC STT Benchmark (DGX GPU)
+
+| Model | Clean WER (60) | GSM Call WER (60) | Noisy `farm_phone` WER (60) | Median Latency (`p50`) | Speed (`RTF`) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`parakeet-tdt-0.6b-v3` (WINNER)** | **7.75%** | **13.62%** | **25.45%** | **60 ms** | **0.012x** |
+| `whisper-large-v3-turbo` | 13.12% | 20.58% | 45.63% | 140 ms | 0.028x |
+| `whisper-large-v3` | 14.31% | 20.38% | 35.88% | 320 ms | 0.066x |
+
+### Simplified v2 Flow Results (`parakeet-tdt-0.6b-v3` + Reconciler `/clerk` -> Thematic `/historian`)
+
+- **Track A (Real EDACC Conversations `EDACC-C05` & `EDACC-C36`, 3 acoustic channels each: clean, gsm, farm_phone):**
+  - Reconciler `/clerk` (`27.8s`, `32.2s`): cleanly separated agreed conversational topics from noisy-mic garbles (`sections=True`, `0` masked tokens).
+  - Thematic `/historian` (`16.9s`): produced `reports/latest_brief.md` with **0 hallucinated decisions, risks, or action items** and explicitly surfaced a real multi-mic observation (2 noisy mics can outvote 1 clean mic on a pronoun).
+- **Track B (Pinecrest 3-Mic Meetings M1 & M2: clean, noisy, gsm):**
+  - Reconciler `/clerk` (`15.9s`, `34.3s`): reconciled 3 accounts per meeting into `Agreed Across Accounts` + `Needs Judge Check`.
+  - Thematic `/historian` v1 (`27.2s`): synthesized `reports/latest_brief.md` directly from `meetings/*.md` with zero Excel/JSON state files.
+  - Student Edit-and-Rerun proof (`31.4s`): adding `## Budget & Vendor Ledger` to `historian/SKILL.md` regenerated `reports/latest_brief_v2_budget.md` with a complete vendor table and net-savings calculations (`3,500 INR` vs initial approval; `12,500 INR` vs Riverstone's revised ask; `0 INR` released).

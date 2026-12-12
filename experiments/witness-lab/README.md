@@ -15,7 +15,9 @@ All experiments use synthetic data only and isolated temporary runtime directori
 - `exp8_stt_recorder.py`: Self-signed HTTPS browser audio recorder + DGX GPU `whisper-large-v3-turbo` STT service with chunk retry recovery and workspace transcript saving (Experiment 8).
 - `bench_generate_audio.py`: Generates the 3 benchmark audio corpora (`scripted` via `indic-parler-tts`, `agent_roleplay` improvised by `codex exec` + `claude -p` via Lockstock passthrough, and `human_edacc` real Indian-English speech) plus degraded distant-mic `*_userB.wav` files.
 - `bench_witness_e2e.py`: End-to-end single-user (all 3 corpora) and 2-user sync/conflict/messy-bucket benchmark (`GPU Whisper STT -> /clerk -> /historian -> history.xlsx` via Lockstock `mode=passthrough`), reported in [docs/witness-lab-benchmark-report.md](../../docs/witness-lab-benchmark-report.md).
-- `bench_review_ui.py`: Local/Tailscale read-only web reviewer (`--host 0.0.0.0 --port 8891`) with 4 tabs (3 single-user arms + Part 2 conflict case), raw audio players, Journalist/Clerk/Historian outputs, rendered `history.xlsx` sheets, and `SKILL.md` viewers.
+- `bench_review_ui.py`: Local/Tailscale read-only web reviewer (`--host 0.0.0.0 --port 8891`) with 6 tabs (3 original single-user arms, Part 2 conflict case, 180-clip Real EDACC Parakeet v3 vs Whisper comparison, and the v2 Reconciler + Thematic Brief flow), raw audio players, and `SKILL.md` viewers.
+- `bench_parakeet_edacc.py`: Benchmarks `parakeet-tdt-0.6b-v3` vs `whisper-large-v3-turbo` vs `whisper-large-v3` on all 180 real Indian-English EDACC clips (`clean`, `gsm`, `farm_phone`) and stitches multi-channel conversations.
+- `bench_v2_reconciler_historian.py`: Runs the simplified Witness v2 2-skill loop (Reconciler `/clerk` -> Thematic Report `/historian` + edit-and-rerun proof) using the winning STT model (`parakeet-tdt-0.6b-v3`).
 - `shots/`: Screenshots captured during live Claude Desktop and Playwright runs.
 
 ## Quick Reproduction

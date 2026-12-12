@@ -34,6 +34,8 @@ import openpyxl
 
 ROOT = Path('/tmp/witness-lab-runtime/bench')
 AUDIO_DIR = ROOT / 'audio'
+V2_ROOT = ROOT / 'parakeet_v2'
+V2_AUDIO_DIR = V2_ROOT / 'audio'
 
 
 def read_text_safe(p: Path) -> str:
@@ -196,11 +198,74 @@ def build_payload() -> dict:
         },
     }
 
+    # Part 3: Parakeet v3 vs Whisper on 180 real EDACC clips + Simplified v2 Flow (Reconciler Clerk + Thematic Historian)
+    parakeet_edacc = None
+    edacc_cmp_p = V2_ROOT / 'edacc_stt_comparison.json'
+    if edacc_cmp_p.exists():
+        ed_raw = json.loads(edacc_cmp_p.read_text(encoding='utf-8'))
+        clips = []
+        for c in ed_raw.get('sample_clips', []):
+            clips.append({
+                **c,
+                'audio_url': f'/audio-v2/{c["audio_file"]}',
+            })
+        parakeet_edacc = {
+            'winner': ed_raw.get('winner'),
+            'summary': ed_raw.get('summary', {}),
+            'sample_clips': clips,
+        }
+
+    v2_flow = None
+    v2_res_p = V2_ROOT / 'v2_flow_results.json'
+    if v2_res_p.exists() and edacc_cmp_p.exists():
+        v2_raw = json.loads(v2_res_p.read_text(encoding='utf-8'))
+        ed_raw = json.loads(edacc_cmp_p.read_text(encoding='utf-8'))
+        tracks_out = {}
+        bucket_map = {'edacc_real': 'edacc_conversations', 'pinecrest_meetings': 'pinecrest_meetings'}
+        for tname, tinfo in v2_raw.get('tracks', {}).items():
+            ws = V2_ROOT / f'ws_{tname}'
+            stitched_by_id = {x['id']: x for x in ed_raw.get('stitched', {}).get(bucket_map[tname], [])}
+            t_meetings = []
+            for m in tinfo.get('meetings', []):
+                st = stitched_by_id.get(m['id'], {})
+                accounts = []
+                for role, rdata in st.get('recordings', {}).items():
+                    tr_path = ws / 'transcripts' / f'{m["id"]}_{role}.txt'
+                    a_file = rdata.get('audio_file', '')
+                    a_url = f'/audio-v2/{a_file}' if (V2_AUDIO_DIR / a_file).exists() else f'/audio/{a_file}'
+                    accounts.append({
+                        'role': role,
+                        'audio_url': a_url,
+                        'transcript': read_text_safe(tr_path),
+                    })
+                t_meetings.append({
+                    **m,
+                    'accounts': accounts,
+                    'reconciled_md': read_text_safe(ws / m['reconciled_file']),
+                })
+            tracks_out[tname] = {
+                'meetings': t_meetings,
+                'historian_v1_metrics': tinfo.get('historian_v1'),
+                'historian_v1_md': read_text_safe(ws / 'reports/latest_brief.md'),
+                'historian_v2_budget_metrics': tinfo.get('historian_v2_budget'),
+                'historian_v2_budget_md': read_text_safe(ws / 'reports/latest_brief_v2_budget.md') if (ws / 'reports/latest_brief_v2_budget.md').exists() else '',
+                'skills': {
+                    'clerk_reconciler': read_text_safe(ws / '.claude/skills/clerk/SKILL.md'),
+                    'historian_thematic': read_text_safe(ws / '.claude/skills/historian/SKILL.md'),
+                },
+            }
+        v2_flow = {
+            'stt_model_used': v2_raw.get('stt_model_used'),
+            'tracks': tracks_out,
+        }
+
     return {
         'whisper_load_s': bench.get('whisper_load_s'),
         'usage': usage_summary,
         'arms': arms,
         'part2': part2,
+        'parakeet_edacc': parakeet_edacc,
+        'v2_flow': v2_flow,
     }
 
 
@@ -337,6 +402,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <button class="tab-btn" data-tab="agent_roleplay">Arm 2: Agent Roleplay (Kolar)</button>
     <button class="tab-btn" data-tab="human_edacc">Arm 3: Human Speech (EDACC)</button>
     <button class="tab-btn" data-tab="part2">Part 2: Multi-User Conflict</button>
+    <button class="tab-btn" data-tab="parakeet_edacc">STT: Parakeet v3 vs Whisper (EDACC)</button>
+    <button class="tab-btn" data-tab="v2_flow">v2 Flow: Reconciler + Thematic Brief</button>
   </div>
 </header>
 <main id="app"><p style="color:var(--muted)">Loading benchmark outputs...</p></main>
@@ -589,6 +656,156 @@ function renderPart2(p2) {
   `;
 }
 
+let ACTIVE_V2_TRACK = 'edacc_real';
+let ACTIVE_V2_BRIEF = 'v1';
+
+function selectV2Track(t) {
+  ACTIVE_V2_TRACK = t;
+  ACTIVE_V2_BRIEF = 'v1';
+  render();
+}
+
+function selectV2Brief(b) {
+  ACTIVE_V2_BRIEF = b;
+  render();
+}
+
+function renderParakeetEdacc(pe) {
+  if (!pe) return '<p style="color:var(--muted)">Parakeet EDACC benchmark not generated yet.</p>';
+  const models = ['parakeet-tdt-0.6b-v3', 'whisper-large-v3-turbo', 'whisper-large-v3'];
+  const conds = ['clean', 'gsm', 'farm_phone'];
+  const rowsHtml = models.map(m => {
+    const s = pe.summary[m];
+    if (!s) return '';
+    const isWin = m === pe.winner;
+    const tds = conds.map(c => {
+      const x = s.by_condition[c];
+      return `<td><b>${(x.corpus_wer*100).toFixed(2)}%</b><br><span style="color:var(--muted)">p50 ${x.p50_ms}ms | RTF ${x.rtf}</span></td>`;
+    }).join('');
+    return `<tr>
+      <td><b>${esc(m)}</b> ${isWin ? '<span class="badge green">WINNER</span>' : ''}<br><span style="color:var(--muted)">load ${s.load_s}s</span></td>
+      ${tds}
+    </tr>`;
+  }).join('');
+
+  const clipsHtml = (pe.sample_clips || []).map((c, idx) => `
+    <div class="card">
+      <h2>
+        Real EDACC Clip ${idx+1}: ${esc(c.id)}
+        <span class="badge ${c.condition==='clean'?'green':'amber'}">${esc(c.condition)}</span>
+        <span class="badge">${esc(c.speaker)} | ${c.seconds}s</span>
+        <span class="badge green">Parakeet ${(c.parakeet_v3.wer*100).toFixed(1)}%</span>
+        <span class="badge">Whisper Turbo ${(c.whisper_turbo.wer*100).toFixed(1)}%</span>
+        <span class="badge">Whisper v3 ${(c.whisper_v3.wer*100).toFixed(1)}%</span>
+      </h2>
+      <audio controls preload="metadata" src="${esc(c.audio_url)}"></audio>
+      <div class="subpanel" style="margin-bottom:10px">
+        <h4><span>Human Ground-Truth Reference</span><span class="badge">EDACC L1: Indian English</span></h4>
+        <pre>${esc(c.reference)}</pre>
+      </div>
+      <div class="grid-2" style="grid-template-columns:repeat(auto-fit, minmax(280px, 1fr))">
+        <div class="subpanel">
+          <h4><span>parakeet-tdt-0.6b-v3</span><span class="badge green">WER ${(c.parakeet_v3.wer*100).toFixed(1)}% | ${c.parakeet_v3.ms}ms</span></h4>
+          <pre>${esc(c.parakeet_v3.text)}</pre>
+        </div>
+        <div class="subpanel">
+          <h4><span>whisper-large-v3-turbo</span><span class="badge amber">WER ${(c.whisper_turbo.wer*100).toFixed(1)}% | ${c.whisper_turbo.ms}ms</span></h4>
+          <pre>${esc(c.whisper_turbo.text)}</pre>
+        </div>
+        <div class="subpanel">
+          <h4><span>whisper-large-v3</span><span class="badge">WER ${(c.whisper_v3.wer*100).toFixed(1)}% | ${c.whisper_v3.ms}ms</span></h4>
+          <pre>${esc(c.whisper_v3.text)}</pre>
+        </div>
+      </div>
+    </div>
+  `).join('');
+
+  return `
+    <p class="subtitle">Head-to-head GPU STT benchmark across ALL <b>180 real Indian-English EDACC human clips</b> (60 clean, 60 GSM call-compressed, 60 noisy farm_phone). Winner: <b>${esc(pe.winner)}</b>.</p>
+    <div class="card">
+      <h2>180-Clip Real Human EDACC Scorecard</h2>
+      <div class="tbl-wrap">
+        <table>
+          <thead><tr><th>Model (DGX GPU)</th><th>Clean (60 clips)</th><th>GSM Call (60 clips)</th><th>Noisy farm_phone (60 clips)</th></tr></thead>
+          <tbody>${rowsHtml}</tbody>
+        </table>
+      </div>
+    </div>
+    ${clipsHtml}
+  `;
+}
+
+function renderV2Flow(v2) {
+  if (!v2) return '<p style="color:var(--muted)">v2 Reconciler + Thematic Brief run not generated yet.</p>';
+  const t = v2.tracks[ACTIVE_V2_TRACK];
+  const trackBtns = `
+    <div class="sheet-tabs" style="margin-bottom:14px">
+      <button class="sheet-btn ${ACTIVE_V2_TRACK==='edacc_real'?'active':''}" onclick="selectV2Track('edacc_real')">Track A: Real EDACC Human Conversations (3 mics each)</button>
+      <button class="sheet-btn ${ACTIVE_V2_TRACK==='pinecrest_meetings'?'active':''}" onclick="selectV2Track('pinecrest_meetings')">Track B: Pinecrest Meetings (3 mics each + Edit/Rerun)</button>
+    </div>
+  `;
+
+  const meetingsHtml = (t.meetings || []).map((m, idx) => {
+    const accHtml = (m.accounts || []).map(a => `
+      <div class="subpanel">
+        <h4><span>${esc(a.role)}</span><span class="badge green">${esc(v2.stt_model_used)}</span></h4>
+        <audio controls preload="metadata" src="${esc(a.audio_url)}"></audio>
+        <details>
+          <summary>Show Parakeet v3 transcript (${esc(a.role)})</summary>
+          <pre style="margin-top:6px">${esc(a.transcript)}</pre>
+        </details>
+      </div>
+    `).join('');
+    return `
+      <div class="card">
+        <h2>
+          Meeting ${idx+1}: ${esc(m.title)}
+          <span class="badge">${esc(m.date)}</span>
+          <span class="badge green">Reconciler Clerk ${m.elapsed_s}s</span>
+          <span class="badge ${m.has_masked_codes?'red':'green'}">Masked: ${m.has_masked_codes?'YES':'0'}</span>
+        </h2>
+        <h3>Step 1 - Everyone Records (3 Independent Accounts via ${esc(v2.stt_model_used)})</h3>
+        <div class="grid-2" style="grid-template-columns:repeat(auto-fit, minmax(300px, 1fr))">${accHtml}</div>
+        <h3>Step 2 - Reconciler /clerk Output (Agreed Across Accounts + Needs Judge Check)</h3>
+        <pre style="max-height:460px">${esc(m.reconciled_md)}</pre>
+      </div>
+    `;
+  }).join('');
+
+  const hasV2 = Boolean(t.historian_v2_budget_md);
+  const briefButtons = hasV2 ? `
+    <div class="sheet-tabs">
+      <button class="sheet-btn ${ACTIVE_V2_BRIEF==='v1'?'active':''}" onclick="selectV2Brief('v1')">v1 Thematic Brief (${t.historian_v1_metrics.elapsed_s}s)</button>
+      <button class="sheet-btn ${ACTIVE_V2_BRIEF==='v2'?'active':''}" onclick="selectV2Brief('v2')">v2 After Student Edit: + Budget &amp; Vendor Ledger (${t.historian_v2_budget_metrics.elapsed_s}s)</button>
+    </div>
+  ` : '';
+  const briefMd = (ACTIVE_V2_BRIEF === 'v2' && hasV2) ? t.historian_v2_budget_md : t.historian_v1_md;
+
+  return `
+    <p class="subtitle">Simplified 2-skill Witness Lab flow using <b>${esc(v2.stt_model_used)}</b>: (1) everyone saves append-only transcripts -> (2) Reconciler <code>/clerk</code> separates <b>Agreed Across Accounts</b> from <b>Needs Judge Check</b> -> (3) Thematic <code>/historian</code> writes a fresh Markdown briefing report over <code>meetings/*.md</code> (zero Excel/binary Drive conflicts).</p>
+    ${trackBtns}
+    ${meetingsHtml}
+    <div class="card">
+      <h2>Step 3 - Thematic /historian Briefing Report (reports/latest_brief.md) <span class="badge green">Stateless Markdown, 0 Excel conflicts</span></h2>
+      ${briefButtons}
+      <pre style="max-height:560px">${esc(briefMd)}</pre>
+    </div>
+    <div class="card">
+      <h2>Skills That Produced the v2 Flow (.claude/skills/)</h2>
+      <div class="grid-2">
+        <div class="subpanel">
+          <h4><span>clerk/SKILL.md</span><span class="badge green">v2 Multi-Account Reconciler</span></h4>
+          <pre>${esc(t.skills.clerk_reconciler)}</pre>
+        </div>
+        <div class="subpanel">
+          <h4><span>historian/SKILL.md</span><span class="badge purple">v2 Thematic Briefing Report</span></h4>
+          <pre>${esc(t.skills.historian_thematic)}</pre>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
 function render() {
   if (!DATA) return;
   document.querySelectorAll('.tab-btn').forEach(b => {
@@ -597,6 +814,10 @@ function render() {
   const app = document.getElementById('app');
   if (ACTIVE_TAB === 'part2') {
     app.innerHTML = renderPart2(DATA.part2);
+  } else if (ACTIVE_TAB === 'parakeet_edacc') {
+    app.innerHTML = renderParakeetEdacc(DATA.parakeet_edacc);
+  } else if (ACTIVE_TAB === 'v2_flow') {
+    app.innerHTML = renderV2Flow(DATA.v2_flow);
   } else {
     app.innerHTML = renderSingleArm(DATA.arms[ACTIVE_TAB]);
   }
@@ -684,6 +905,17 @@ class ReviewHandler(BaseHTTPRequestHandler):
                 self._send_bytes(b'Forbidden', 'text/plain', 403)
                 return
             self._serve_file_with_range(AUDIO_DIR / fname, 'audio/wav')
+            return
+
+        if path.startswith('/audio-v2/'):
+            fname = os.path.basename(path[len('/audio-v2/'):])
+            if not fname.endswith('.wav'):
+                self._send_bytes(b'Forbidden', 'text/plain', 403)
+                return
+            target = V2_AUDIO_DIR / fname
+            if not target.exists():
+                target = AUDIO_DIR / fname
+            self._serve_file_with_range(target, 'audio/wav')
             return
 
         if path.startswith('/download/'):

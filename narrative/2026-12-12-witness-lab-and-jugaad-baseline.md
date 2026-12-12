@@ -59,5 +59,20 @@ a 2-user sync/conflict/messy-buckets test:
   identical `history.xlsx` back to both folders.
 - **Total inference cost across all 14 agent runs (74 API turns):** `~$0.043 USD` on DeepSeek V4.1 Flash.
 
-Next up: evaluate **Meetily** (and compare against Yogurt / a lightweight Silo Whisper endpoint for Windows) alongside
+## Refining STT and simplifying the 2-skill loop
+
+Reviewing the first benchmark audio over a local Tailscale reviewer UI surfaced two immediate improvements:
+
+1. **Parakeet v3 beats Whisper decisively on real Indian-English speech.** Across all 180 real human EDACC clips (`60
+   clean`, `60 gsm`, `60 farm_phone`), `parakeet-tdt-0.6b-v3` scored **7.75% / 13.62% / 25.45% WER** at **60 ms** median
+   latency — cutting clean WER nearly in half compared to `whisper-large-v3-turbo` (`13.12% / 20.58% / 45.63%`) and
+   beating `whisper-large-v3` (`14.31% / 20.38% / 35.88%`) while running 2.3x-5.3x faster.
+2. **Reconciler Clerk + Thematic Report Historian removes Excel/state-machine fragility completely.** Everyone saves
+   append-only transcripts (`transcripts/YYYY-MM-DD_<name>.txt`); `/clerk` reconciles all accounts of a meeting into one
+   `meetings/YYYY-MM-DD_reconciled.md` split into *Agreed Across Accounts* and *Needs Judge Check*; and `/historian`
+   simply reads `meetings/*.md` chronologically to write a fresh thematic Markdown briefing report (`reports/latest_brief.md`).
+   Tested on both real 3-channel EDACC conversations (0 hallucinated decisions) and 3-mic Pinecrest meetings (including
+   a live student edit adding a `Budget & Vendor Ledger` section and regenerating cleanly in 31s).
+
+Next up: evaluate **Meetily** (and compare against Yogurt / a lightweight Silo Parakeet-v3 endpoint for Windows) alongside
 the real Google Drive desktop sync app so students have a simple, repeatable setup on Mac and Windows.
