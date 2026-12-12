@@ -1,0 +1,47 @@
+# Witness Lab Architecture Investigation - Reproducible Experiments
+
+Reproducible scripts, synthetic fixtures, skills, and screenshot evidence supporting [docs/witness-lab-architecture-report.md](../../docs/witness-lab-architecture-report.md).
+
+All experiments use synthetic data only and isolated temporary runtime directories under `/tmp/witness-lab-runtime/`. They never modify production `~/.config/lockstock/`, `~/lockstock-data/`, or `~/.config/Claude-3p/`.
+
+## Layout
+
+- `fixtures/`: Synthetic meeting transcripts (`transcript_01_watershed.txt`, `transcript_02_watershed.txt`).
+- `skills/`: Minimal Witness skills (`clerk/SKILL.md`, `historian/SKILL.md`).
+- `test_mcp_server.py`: Authenticated Streamable HTTP MCP server (`echo`, `list_files`, `read_file`, `write_file`, plus `--mcp-app` `review_memory_proposals` widget) jailed to a synthetic workspace (Experiments 2 & 7).
+- `exp5_claude_code_runner.py`: Sandboxed `bwrap` runner executing `claude -p` through Lockstock (with a local `output_config` compatibility shim) verifying isolation, `/clerk`, `/historian --json-schema`, `--resume`, `.xlsx` creation, and `--mcp-config` (Experiment 5).
+- `exp6_minimal_skill_runner.py`: Minimal ~170-line Python `SKILL.md` runner calling Lockstock `/v1/messages` directly with schema validation and zero agent tools (Experiment 6).
+- `exp7_browser_judge_mini.py`: Minimal browser-hosted Judge Approve/Reject mini writing approved updates to `memory.md` (Experiment 7B).
+- `exp8_stt_recorder.py`: Self-signed HTTPS browser audio recorder + DGX GPU `whisper-large-v3-turbo` STT service with chunk retry recovery and workspace transcript saving (Experiment 8).
+- `shots/`: Screenshots captured during live Claude Desktop and Playwright runs.
+
+## Quick Reproduction
+
+```bash
+# 1. Start disposable local Lockstock gateway on 127.0.0.1:8879
+mkdir -p /tmp/witness-lab-runtime/{config,data}
+LOCKSTOCK_CONFIG=/tmp/witness-lab-runtime/config \
+LOCKSTOCK_DATA=/tmp/witness-lab-runtime/data \
+LOCKSTOCK_PUBLIC_URL=http://127.0.0.1:8879 \
+LOCKSTOCK_ROUTES='{"anthropic/claude-sonnet-5.5": "deepseek/deepseek-v4.1-flash", "anthropic/claude-haiku-5.5": "deepseek/deepseek-v4.1-flash"}' \
+.venv/bin/python -I gateway/gateway.py serve --host 127.0.0.1 --port 8879 --raw-log
+
+# 2. Issue disposable config
+LOCKSTOCK_CONFIG=/tmp/witness-lab-runtime/config \
+LOCKSTOCK_DATA=/tmp/witness-lab-runtime/data \
+LOCKSTOCK_PUBLIC_URL=http://127.0.0.1:8879 \
+.venv/bin/python -I gateway/gateway.py event-config witness_exp --budget-usd 5 --out /tmp/witness-lab-runtime/io-witness_exp.json
+
+# 3. Start Witness MCP server
+python3 experiments/witness-lab/test_mcp_server.py --port 8881 \
+  --workspace /tmp/witness-lab-runtime/witness-workspace \
+  --token witness-mcp-test-token --log /tmp/witness-lab-runtime/mcp-server.jsonl --mcp-app
+
+# 4. Run Experiments 5 & 6
+python3 experiments/witness-lab/exp5_claude_code_runner.py
+python3 experiments/witness-lab/exp6_minimal_skill_runner.py
+
+# 5. Start Experiment 8 HTTPS STT recorder
+/home/beeps/.local/share/silo-voice/venv/bin/python -u experiments/witness-lab/exp8_stt_recorder.py \
+  --port 8885 --workspace /tmp/witness-lab-runtime/witness-workspace
+```

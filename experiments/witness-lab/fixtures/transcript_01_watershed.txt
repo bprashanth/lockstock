@@ -1,0 +1,14 @@
+# Meeting Transcript 01 - Synthetic Test Fixture
+Date: 2026-11-10
+Meeting: Pinecrest Watershed Committee Monthly Review
+Attendees: Asha Menon (Coordinator), Kabir Rao (Engineer), Devika Nair (Treasurer)
+
+[00:00:12] Asha Menon: Let's review the check-dam repair budget for Sector North. Kabir, where are we on the masonry quote?
+[00:00:35] Kabir Rao: We got two quotes. Riverstone Builders quoted 42,000 INR with a 3-week timeline. Hilltop Masons quoted 38,500 INR but cannot start until December 5.
+[00:01:05] Devika Nair: Our reserve fund has 50,000 INR available for Q4 repairs. If we want repairs done before winter rain, Riverstone Builders is safer despite costing 3,500 INR more.
+[00:01:30] Asha Menon: Agreed. Let's formally approve Riverstone Builders at 42,000 INR and target completion by December 1.
+[00:01:52] Kabir Rao: I will issue the work order to Riverstone Builders by November 12 and inspect the sluice gate valves on November 15.
+[00:02:18] Devika Nair: I will release the 15,000 INR advance payment once Kabir confirms the signed work order.
+[00:02:44] Asha Menon: One open question: we still do not know whether the district office will reimburse the 8,000 INR silt-testing fee. Devika, can we flag that as pending?
+[00:03:05] Devika Nair: Yes, I will follow up with the district clerk next week, but right now reimbursement is unresolved.
+[00:03:22] Asha Menon: Also note a risk: if monsoon seepage widens the eastern crack before November 20, we may need an extra 6,000 INR for steel reinforcement.
