@@ -18,7 +18,10 @@ All experiments use synthetic data only and isolated temporary runtime directori
 - `bench_review_ui.py`: Local/Tailscale read-only web reviewer (`--host 0.0.0.0 --port 8891`) with 6 tabs (3 original single-user arms, Part 2 conflict case, 180-clip Real EDACC Parakeet v3 vs Whisper comparison, and the v2 Reconciler + Thematic Brief flow), raw audio players, and `SKILL.md` viewers.
 - `bench_parakeet_edacc.py`: Benchmarks `parakeet-tdt-0.6b-v3` vs `whisper-large-v3-turbo` vs `whisper-large-v3` on all 180 real Indian-English EDACC clips (`clean`, `gsm`, `farm_phone`) and stitches multi-channel conversations.
 - `bench_v2_reconciler_historian.py`: Runs the simplified Witness v2 2-skill loop (Reconciler `/clerk` -> Thematic Report `/historian` + edit-and-rerun proof) using the winning STT model (`parakeet-tdt-0.6b-v3`).
-- `shots/`: Screenshots captured during live Claude Desktop and Playwright runs.
+- `build_starter_kits.py`: Builds the participant starter folders and ZIPs under `starter-kits/` (`The-Witness.zip` and `Blank-Lab.zip`).
+- `test_novice_zip_e2e.py`: Unzips `starter-kits/The-Witness.zip` and runs the full 7-step novice progression (explain skill -> v0 Clerk -> edit Clerk -> 2-pass Journalist/Clerk with glossary -> Historian false-consensus check -> offline HTML mini `minis/courtroom.html` -> `additionalDirectories` two-folder test).
+- `starter-kits/`: Source folders and built `The-Witness.zip` + `Blank-Lab.zip` ready for participants (see [docs/witness-lab-participant-test-guide.md](../../docs/witness-lab-participant-test-guide.md)).
+- `shots/`: Screenshots captured during live Claude Desktop and Playwright runs (including `novice-mini-courtroom.png`).
 
 ## Quick Reproduction
 
