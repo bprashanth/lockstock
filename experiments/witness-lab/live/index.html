@@ -1,0 +1,403 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" /><meta
+    name="viewport"
+    content="width=device-width,initial-scale=1"
+  />
+  <title>The Witness · Conversation</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      background: #f7f6ee;
+      color: #133b36;
+      font:
+        17px/1.45 system-ui,
+        sans-serif;
+      margin: auto;
+      max-width: 930px;
+      padding: 3vh 24px;
+    }
+    header,
+    nav,
+    article {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    header {
+      font-weight: 750;
+      letter-spacing: 0.03em;
+    }
+    small,
+    footer {
+      font-size: 14px;
+      color: #486460;
+      font-weight: 450;
+    }
+    h1 {
+      font-size: clamp(29px, 5vw, 46px);
+      line-height: 1.12;
+      letter-spacing: -0.045em;
+      margin: 14px 0;
+    }
+    p {
+      margin: 8px 0 20px;
+    }
+    section {
+      background: white;
+      padding: 4% 5%;
+      border: 1px solid #d6dfd6;
+      border-radius: 24px;
+      margin: 22px 0;
+    }
+    button {
+      background: #086451;
+      font: bold 16px system-ui;
+      color: white;
+      border: 0;
+      border-radius: 40px;
+      padding: 15px 26px;
+      cursor: pointer;
+    }
+    button:disabled {
+      opacity: 0.6;
+    }
+    #end {
+      background: #edf3ed;
+      color: #134e46;
+    }
+    #actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-top: 20px;
+    }
+    #tag {
+      font-weight: 700;
+      font-size: 14px;
+      color: #156756;
+    }
+    #graphic {
+      width: 29%;
+      min-width: 145px;
+      max-width: 210px;
+      margin-left: 12px;
+    }
+    nav {
+      gap: 8px;
+      margin: 18px auto 24px;
+    }
+    nav div {
+      width: 24%;
+      align-self: stretch;
+      border-top: 3px solid #ccd7ce;
+      padding: 15px 2px 0;
+    }
+    nav strong,
+    nav small {
+      display: block;
+    }
+    svg {
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+    nav svg {
+      width: 35px;
+      height: 35px;
+      margin-bottom: 7px;
+    }
+    nav .on {
+      color: #086451;
+      border-color: #086451;
+    }
+    footer {
+      border-top: 1px solid #cbd6ce;
+      padding-top: 14px;
+    }
+    #last {
+      font-size: 16px;
+      max-width: 520px;
+      overflow-wrap: anywhere;
+    }
+    #error {
+      color: #a33728;
+    }
+    #mic.live {
+      background: #ae391d;
+    }
+    .live ~ span {
+      color: #ae391d;
+    }
+    #timer {
+      align-self: center;
+      font-size: 14px;
+    }
+    strong {
+      letter-spacing: -0.02em;
+    }
+    #hint {
+      font-size: 16px;
+    }
+    button[hidden] {
+      display: none;
+    }
+    @media (max-width: 620px) {
+      body {
+        padding: 16px;
+      }
+      #graphic {
+        display: none;
+      }
+      nav {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 15px;
+      }
+      nav div {
+        width: auto;
+      }
+      nav svg {
+        float: left;
+        width: 24px;
+        margin-right: 6px;
+      }
+      nav small {
+        clear: both;
+      }
+      section {
+        padding: 23px;
+      }
+      button {
+        padding: 13px 18px;
+      }
+    }
+  </style>
+  <header>The Witness <small>English · Up to 12 turns</small></header>
+  <section>
+    <article>
+      <div aria-live="polite">
+        <div id="tag">1 &nbsp; / &nbsp; Talk with Kavita · AI colleague</div>
+        <h1 id="title">What are you planning?</h1>
+        <p id="hint">
+          Choose a real task. Tell Kavita what needs doing and by when.
+        </p>
+        <div id="last"></div>
+        <div id="error"></div>
+        <div id="actions">
+          <button id="mic">Start recording</button
+          ><button id="end" hidden>Finish & save</button
+          ><span id="timer"></span>
+        </div>
+      </div>
+      <svg id="graphic" viewBox="0 0 200 200" aria-hidden="true">
+        <circle cx="100" cy="100" r="94" fill="#eff5e9" />
+        <path
+          d="M10 53Q10 32 31 32H120Q141 32 141 53V96Q141 116 121 116H63L33 141V116Q10 116 10 95Z"
+          fill="#10735e"
+        />
+        <path
+          d="M34 69v9m13-21v34m13-46v58m13-40v21m13-34v47m13-37v27m13-19v10"
+          fill="none"
+          stroke="#fffcde"
+          stroke-width="6"
+        />
+        <path
+          d="M86 111Q86 92 105 92H173Q192 92 192 111V143Q192 162 173 162V182L149 162H105Q86 162 86 143Z"
+          fill="#ffca77"
+          stroke="white"
+          stroke-width="6"
+        />
+        <path
+          d="M113 128l16 13 32-29"
+          fill="none"
+          stroke="#133b36"
+          stroke-width="7"
+        />
+      </svg>
+    </article>
+  </section>
+  <nav aria-label="Activities"></nav>
+  <footer id="note">
+    Ask permission before recording. Audio and transcripts go to your Dropbox
+    test room. Words go to DeepSeek. Leave out private details. Use headphones.
+  </footer>
+  <script>
+    const $ = (id) => document.getElementById(id),
+      mic = $("mic"),
+      end = $("end");
+    const steps = [
+      [
+        "Record",
+        "Take turns talking.",
+        "M12 4a4 4 0 0 1 8 0v10a4 4 0 0 1-8 0z M7 13a9 9 0 0 0 18 0M16 22v7m-5 0h10",
+      ],
+      [
+        "Check",
+        "Compare two written copies.",
+        "M2 3h13v22H2zM18 7h12v22H18zM6 9h5m-5 5h5m11-1h4m-4 5h4",
+      ],
+      [
+        "Sort",
+        "Find decisions, tasks and questions.",
+        "M3 6l3 3 5-6m4 4h14M3 16l3 3 5-6m4 4h14M3 26l3 3 5-6m4 4h14",
+      ],
+      [
+        "Share",
+        "Track changes across meetings. Build a task board.",
+        "M2 4h28v24H2zM2 11h28M12 11v17m9-17v17M5 16h4m6 4h3m6-4h3",
+      ],
+    ];
+    document.querySelector("nav").innerHTML = steps
+      .map(
+        ([a, b, d], i) =>
+          '<div><svg viewBox="0 -1 32 34"><path d="' +
+          d +
+          '" fill="none" stroke="currentColor" stroke-width="2.2"/></svg><strong>' +
+          (i + 1) +
+          ". " +
+          a +
+          "</strong><small>" +
+          b +
+          "</small></div>",
+      )
+      .join("");
+    const step = (i) =>
+      [...document.querySelectorAll("nav div")].forEach((x, n) =>
+        x.classList.toggle("on", n === i),
+      );
+    step(0);
+    let key = "",
+      ctx,
+      rec,
+      stream,
+      tick,
+      turns = 0;
+    function show(title, hint, label) {
+      $("title").textContent = title;
+      $("hint").textContent = hint;
+      mic.textContent = label;
+      mic.disabled = !label;
+      mic.hidden = !label;
+      end.hidden = !label || !turns || rec?.state === "recording";
+    }
+    async function post(path, body) {
+      const r = await fetch("/" + path, {
+        method: "POST",
+        headers: { "X-Call": key },
+        body,
+      });
+      if (!r.ok) throw Error("Check the connection and try again.");
+      const v = await r.json();
+      if (v.error) throw Error(v.error);
+      return v;
+    }
+    function capture(source) {
+      const r = new MediaRecorder(source, {
+          mimeType: "audio/webm;codecs=opus",
+        }),
+        chunks = [];
+      r.data = new Promise((resolve, reject) => {
+        r.ondataavailable = (e) => chunks.push(e.data);
+        r.onerror = reject;
+        r.onstop = () => resolve(new Blob(chunks));
+      });
+      r.start();
+      return r;
+    }
+    function stopMic() {
+      clearInterval(tick);
+      stream?.getTracks().forEach((t) => t.stop());
+      mic.classList.remove("live");
+      $("timer").textContent = "";
+    }
+    mic.onclick = async () => {
+      if (turns === 12) return end.click();
+      mic.disabled = true;
+      end.hidden = true;
+      $("error").textContent = "";
+      try {
+        if (rec?.state !== "recording") {
+          ctx ??= new AudioContext();
+          await ctx.resume();
+          if (!key) key = (await post("start")).key;
+          stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          rec = capture(stream);
+          mic.classList.add("live");
+          $("last").textContent = "";
+          show(
+            "Listening…",
+            "Speak for up to 25 seconds. Send when you finish.",
+            "Send my turn",
+          );
+          let n = 25;
+          $("timer").textContent = n + "s";
+          tick = setInterval(() => {
+            if (--n <= 0) mic.click();
+            else $("timer").textContent = n + "s";
+          }, 1000);
+          return;
+        }
+        rec.stop();
+        stopMic();
+        show("One moment…", "Kavita is thinking.");
+        const v = await post("turn", await rec.data);
+        const src = ctx.createBufferSource(),
+          dest = ctx.createMediaStreamDestination();
+        src.buffer = await ctx.decodeAudioData(
+          Uint8Array.from(atob(v.audio), (c) => c.charCodeAt(0)).buffer,
+        );
+        src.connect(ctx.destination);
+        src.connect(dest);
+        const copy = capture(dest.stream);
+        show("Kavita", "“" + v.line + "”");
+        $("last").textContent = "You said “" + v.words + "”";
+        await new Promise((resolve) => {
+          src.onended = resolve;
+          src.start();
+        });
+        copy.stop();
+        turns = (await post("played", await copy.data)).turns;
+        show(
+          "Kavita",
+          "“" + v.line + "”",
+          turns === 12 ? "Finish & save" : "Record my reply",
+        );
+        if (turns === 12) end.hidden = true;
+      } catch (e) {
+        stopMic();
+        show(
+          "Let’s try again",
+          "Check your microphone and connection, then repeat your last turn.",
+          "Start recording",
+        );
+        $("error").textContent = e.message;
+      }
+    };
+    end.onclick = async () => {
+      $("last").textContent = "";
+      $("error").textContent = "";
+      show(
+        "Writing both copies…",
+        "Keep this page open while they save to Dropbox.",
+      );
+      try {
+        await post("finish");
+        step(1);
+        $("tag").textContent = "2  /  Check the words";
+        show(
+          "Saved to Dropbox",
+          "Wait for Dropbox to finish syncing. In Claude, ask “What did we say?”",
+        );
+        $("last").textContent =
+          "Listen back to a difference before you choose the right words.";
+        $("note").textContent =
+          "One call, two transcriptions. Both can miss the same word.";
+      } catch (e) {
+        $("error").textContent = e.message;
+        end.hidden = false;
+      }
+    };
+  </script>
+</html>
