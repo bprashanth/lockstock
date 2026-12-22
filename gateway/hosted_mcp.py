@@ -106,10 +106,10 @@ def _track_loop(user, ds, obj):
     return obj
 
 
-def call(gw, user, name, args, base_url, session_id=None):
+def call(gw, user, name, args, base_url, session_id=None, mask=True):
     a = lambda *parts, method='GET', body=None, tables=None: ioservice.api(
         gw, user, method, list(parts), json.dumps(body).encode() if body is not None else b'', base_url,
-        tables=tables, session_id=session_id)[1]
+        tables=tables, session_id=session_id, mask=mask)[1]
     if name == 'io_add_file':
         out = a('drop')
         return {**out, 'note': 'Give the person this link code exactly as written. After they say done, call io_files.'}
@@ -132,7 +132,7 @@ def call(gw, user, name, args, base_url, session_id=None):
     return {'error': 'Unknown tool'}
 
 
-def rpc(gw, user, msg, base_url, meta=None):
+def rpc(gw, user, msg, base_url, meta=None, mask=True):
     """One JSON-RPC message. Returns the response object, or None for a notification."""
     mid, method = msg.get('id'), msg.get('method')
     if meta is not None and method:
@@ -151,7 +151,7 @@ def rpc(gw, user, msg, base_url, meta=None):
         if meta is not None and tname:
             meta['tool'] = tname
         try:
-            obj = private(call(gw, user, tname, p.get('arguments') or {}, base_url))
+            obj = private(call(gw, user, tname, p.get('arguments') or {}, base_url, mask=mask))
         except Exception as e:  # never echo file contents
             obj = {'error': type(e).__name__}
         text = json.dumps(obj, ensure_ascii=False, separators=(',', ':')) if (isinstance(obj, dict) and obj.get('summary_only')) else json.dumps(obj, ensure_ascii=False, indent=1)
@@ -161,10 +161,11 @@ def rpc(gw, user, msg, base_url, meta=None):
             if is_err:
                 meta['error_kind'] = str(obj.get('error', '')).split(':', 1)[0][:40]
         # Certify IO-produced tool results so ccproxy passes them through verbatim when Desktop echoes them back.
-        try:
-            gw.proxy(user).certify_tool_result(text)
-        except Exception:
-            pass
+        if mask:
+            try:
+                gw.proxy(user).certify_tool_result(text)
+            except Exception:
+                pass
         result = {'content': [{'type': 'text', 'text': text}],
                   'isError': is_err}
     elif method == 'ping':
@@ -174,7 +175,7 @@ def rpc(gw, user, msg, base_url, meta=None):
     return {'jsonrpc': '2.0', 'id': mid, 'result': result}
 
 
-def handle(gw, h, user, base_url):
+def handle(gw, h, user, base_url, mask=True):
     if h.command != 'POST':  # no server-initiated stream
         h.send_response(405)
         h.send_header('Allow', 'POST')
@@ -190,9 +191,9 @@ def handle(gw, h, user, base_url):
         return {'is_error': True, 'error_kind': 'ParseError'}
     meta = {}
     if isinstance(msg, list):
-        out = [r for r in (rpc(gw, user, m, base_url, meta) for m in msg if isinstance(m, dict)) if r]
+        out = [r for r in (rpc(gw, user, m, base_url, meta, mask=mask) for m in msg if isinstance(m, dict)) if r]
     else:
-        out = rpc(gw, user, msg, base_url, meta) if isinstance(msg, dict) else None
+        out = rpc(gw, user, msg, base_url, meta, mask=mask) if isinstance(msg, dict) else None
     if not out:
         h.send_response(202)
         h.send_header('Content-Length', '0')

@@ -780,7 +780,8 @@ class Gateway:
                 self.log(None, {**entry, 'path': '/mcp', 'status': 401, 'duration_ms': ms()})
                 return self.send(h, 401, {'error': 'Unknown MCP link'})
             (DATA / who['user'] / 'workspace').mkdir(parents=True, exist_ok=True, mode=0o700)
-            mcp_meta = hosted_mcp.handle(self, h, who['user'], PUBLIC_URL) or {}
+            mcp_meta = hosted_mcp.handle(self, h, who['user'], PUBLIC_URL,
+                                         mask=(who.get('mode', 'protect') == 'protect')) or {}
             return self.log(who['user'], {**entry, 'path': '/mcp', 'status': 'mcp', 'duration_ms': ms(), **mcp_meta})
         if path == '/app/join' or path.startswith('/app/join/'):
             handled, join_user, join_status = webapp.handle_join(self, h, path)

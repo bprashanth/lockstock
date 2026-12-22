@@ -60,24 +60,25 @@ def now():
     return dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds')
 
 
-def profile(series, vault, ws):
+def profile(series, vault, ws, mask=True):
     """How a column is made up, so code written against the samples handles the odd cells too."""
     import pandas as pd
+    mv = (lambda v: ws.mask_value(v, vault)) if mask else (lambda v: v)
     vals = series.astype(str).str.strip()
     vals = vals[(vals != '') & (vals.str.lower() != 'nan') & (vals.str.lower() != 'none')]
     num = pd.to_numeric(vals, errors='coerce')
     out = {'numbers': int(num.notna().sum()), 'text': int(num.isna().sum()), 'empty': int(len(series) - len(vals))}
     if out['numbers'] and out['text']:
-        out['text_examples'] = [ws.mask_value(v, vault) for v in list(dict.fromkeys(vals[num.isna()]))[:3]]
+        out['text_examples'] = [mv(v) for v in list(dict.fromkeys(vals[num.isna()]))[:3]]
     # What a dashboard needs to know about a column, so the model doesn't spend a query per column finding out:
     # DeepSeek ran 46 queries, most of them "SELECT x, count(*) GROUP BY x", before drawing one page (2026-12-01).
     counts = vals.value_counts()
     out['distinct'] = int(len(counts))
     if 0 < len(counts) <= 12:
-        out['values'] = [[ws.mask_value(jsonable(v), vault), int(n)] for v, n in counts.items()]
+        out['values'] = [[mv(jsonable(v)), int(n)] for v, n in counts.items()]
     if out['numbers'] and not out['text']:
         plain = lambda x: int(x) if float(x).is_integer() else float(x)
-        out['min'], out['max'] = ws.mask_value(plain(num.min()), vault), ws.mask_value(plain(num.max()), vault)
+        out['min'], out['max'] = mv(plain(num.min())), mv(plain(num.max()))
     return out
 
 
@@ -788,18 +789,21 @@ class Workspace:
                           'donut': [str(c) for c in frame.columns if str(c) in donut]}
         return out
 
-    def describe(self, ds, sample=5, tables=None):
+    def describe(self, ds, sample=5, tables=None, mask=True):
         """What the model may see: sheets, tables, columns, row counts and (for small workbooks or requested tables)
-        column profiles and sample rows. Cached per (dataset, tables, sample) until vault/consent changes."""
+        column profiles and sample rows. Cached per (dataset, tables, sample, mask) until vault/consent changes."""
         req_tables = tuple(sorted({str(t).strip().lower() for t in (tables or []) if str(t).strip()})) or None
 
         def build():
             self.activate_scope(ds, merge=True)
             meta = self.meta(ds)
-            vault = self._cached('vault', None, self.vault)
-            hidden = set(meta['consent']['hidden'])
-            tiers = meta['consent'].get('tiers') or {}
-            frames, synthetic, donut = self._cached('frames', ds, lambda: self.model_frames(ds))
+            vault = self._cached('vault', None, self.vault) if mask else None
+            hidden = set(meta['consent']['hidden']) if mask else set()
+            tiers = (meta['consent'].get('tiers') or {}) if mask else {}
+            if mask:
+                frames, synthetic, donut = self._cached('frames', ds, lambda: self.model_frames(ds))
+            else:
+                frames, synthetic, donut = self._split(ds, self.sheets(ds)), set(), set()
             positions = self.positions(ds)
             total_cols = sum(len(f.columns) for f in frames.values())
             compact = req_tables is None and (len(frames) > 3 or total_cols > 40)
@@ -826,7 +830,7 @@ class Workspace:
                         compact_cols.append(col_info)
                     sheets.append({'sheet': sheet, 'table': tname, 'rows': len(frame), 'columns': compact_cols})
                 else:
-                    rows = [[self.mask_value(jsonable(v), vault) for v in row]
+                    rows = [[self.mask_value(jsonable(v), vault) if mask else jsonable(v) for v in row]
                             for row in frame.head(sample).itertuples(index=False)]
                     sheets.append({
                         'sheet': sheet, 'table': tname, 'rows': len(frame),
@@ -835,10 +839,10 @@ class Workspace:
                                      'coded': c in hidden and c not in synthetic and c not in donut,
                                      'synthetic': c in synthetic,
                                      **({'donut_geo': True} if c in donut else {}),
-                                     **profile(frame[c], vault, self)} for c in cols],
+                                     **profile(frame[c], vault, self, mask=mask)} for c in cols],
                         'sample_rows': rows,
                     })
-            self._describe_layout(ds, sheets, frames, positions, vault)
+            self._describe_layout(ds, sheets, frames, positions, vault, mask=mask)
             out = {'dataset': ds, 'file': meta['file'], 'sheets': sheets}
             if compact:
                 out['summary_only'] = True
@@ -846,18 +850,19 @@ class Workspace:
                     f'This workbook has {len(frames)} sheets, so column profiles and sample rows are omitted to keep '
                     'this catalog compact. Call io_read with tables=["table_name", ...] to inspect column profiles '
                     'and sample rows for the specific sheet(s) you need, or query any table directly with io_execute. '
-                    'Coded columns hold codes (NAME_001...): use them as-is in SQL and in pages. Synthetic columns '
-                    'hold made-up numbers of the right shape; for real numbers use io_export or io_publish. '
-                    'Every table also has a _row column for spreadsheet row citations.' + LAYOUT_NOTE
+                    + ('Coded columns hold codes (NAME_001...): use them as-is in SQL and in pages. Synthetic columns '
+                       'hold made-up numbers of the right shape; for real numbers use io_export or io_publish. ' if mask else '')
+                    + 'Every table also has a _row column for spreadsheet row citations.' + LAYOUT_NOTE
                 )
             else:
                 if req_tables is not None and not sheets:
                     out['available_tables'] = available
                 out['note'] = (
-                    'Coded columns hold codes (NAME_001...): use them as-is in SQL and in pages. Synthetic columns '
-                    'hold made-up numbers of the right shape: build and test with them, but never report them as '
-                    'facts; to show real results, use io_export or an io_publish page, which run on the real '
-                    'numbers. Each column lists '
+                    ('Coded columns hold codes (NAME_001...): use them as-is in SQL and in pages. Synthetic columns '
+                     'hold made-up numbers of the right shape: build and test with them, but never report them as '
+                     'facts; to show real results, use io_export or an io_publish page, which run on the real '
+                     'numbers. ' if mask else '')
+                    + 'Each column lists '
                     'how many cells are numbers, text and empty; where numbers and text mix (text_examples), '
                     'clean the text before calculating or those cells will drop out. Columns with few distinct values list '
                     'them with counts (values), and number columns give min and max: use these instead of a query '
@@ -867,9 +872,9 @@ class Workspace:
                 )
             return out
 
-        return self._cached(('describe', req_tables, sample), ds, build)
+        return self._cached(('describe', req_tables, sample, mask), ds, build)
 
-    def _describe_layout(self, ds, sheets, frames, positions, vault):
+    def _describe_layout(self, ds, sheets, frames, positions, vault, mask=True):
         """What the file's layout tells the model, per table: computed columns and totals rows from its formulas,
         blocks of rows that look like a separate table (unless the person already split them out), and number
         columns whose stray labels are empty in SQL. A survey sheet took 67 queries to understand without these
@@ -901,7 +906,8 @@ class Workspace:
                     entry['other_blocks'] = [{'rows': f"{b['rows'][0]}-{b['rows'][-1]}", 'why': b['why'],
                                               'columns_filled': len(b['columns'])} for b in left]
             rows = positions.get(sheet, ([],))[0]
-            stray, more = layout.stray_summary(frame, rows, mask=lambda v: self.mask_value(v, vault))
+            mv = (lambda v: self.mask_value(v, vault)) if mask else (lambda v: v)
+            stray, more = layout.stray_summary(frame, rows, mask=mv)
             if stray:
                 entry['labels_in_number_columns'] = stray + ([{'more_columns': more}] if more else [])
 
@@ -1800,18 +1806,18 @@ def handle_api(gw, h, user, path, base_url):
     return send_json(h, code, obj)
 
 
-def api(gw, user, method, parts, raw, base_url, filename='file.xlsx', tables=None, session_id=None):
+def api(gw, user, method, parts, raw, base_url, filename='file.xlsx', tables=None, session_id=None, mask=True):
     """The IO calls behind both MCPs (local and hosted). Returns (status, object). Keys starting with _ hold real
     secret links and are for the person's computer only."""
     ws = gw.workspace(user)
     resolved_ds = None
     try:
         if parts == ['datasets'] and method == 'POST':
-            return 200, status(ws, ws.add(filename, raw), user, base_url)
+            return 200, status(ws, ws.add(filename, raw), user, base_url, mask=mask)
         if parts == ['datasets'] and method == 'GET':
             pinned = ws.pinned_datasets(session_id)
             ds_ids = [ds for ds in ws.datasets() if pinned is None or ds in pinned]
-            out = {'datasets': [{k: v for k, v in status(ws, ds, user, base_url, include_schema=False).items()
+            out = {'datasets': [{k: v for k, v in status(ws, ds, user, base_url, include_schema=False, mask=mask).items()
                                  if k in ('dataset', 'file', 'approved', 'review_link', '_url')}
                                 for ds in ds_ids]}
             if not ds_ids:
@@ -1825,13 +1831,13 @@ def api(gw, user, method, parts, raw, base_url, filename='file.xlsx', tables=Non
             return 200, out
         if len(parts) == 2 and parts[0] == 'datasets' and method == 'GET':
             resolved_ds = ws.resolve_pinned_dataset(parts[1], session_id)
-            return 200, status(ws, resolved_ds, user, base_url, include_schema=True, tables=tables)
+            return 200, status(ws, resolved_ds, user, base_url, include_schema=True, tables=tables, mask=mask)
         body = json.loads(raw or b'{}')
         if len(parts) == 3 and parts[0] == 'datasets' and parts[2] == 'query':
             resolved_ds = ws.resolve_pinned_dataset(parts[1], session_id)
             if not ws.approved(resolved_ds):
-                return 403, status(ws, resolved_ds, user, base_url, include_schema=False)
-            return 200, ws.query(resolved_ds, str(body.get('sql', '')))
+                return 403, status(ws, resolved_ds, user, base_url, include_schema=False, mask=mask)
+            return 200, ws.query(resolved_ds, str(body.get('sql', '')), mask=mask)
         if parts == ['minis']:
             mini_ds = [ws.resolve_pinned_dataset(str(d), session_id) for d in (body.get('datasets') or [])]
             slug, v, token = ws.publish(str(body.get('title', 'Mini')), str(body.get('html', '')), mini_ds)
@@ -1860,7 +1866,7 @@ def api(gw, user, method, parts, raw, base_url, filename='file.xlsx', tables=Non
         raw_msg = str(e).split('\n')[0][:300]
         ename = type(e).__name__
         try:
-            msg = ws.mask_value(raw_msg, ws._cached('vault', None, ws.vault))
+            msg = ws.mask_value(raw_msg, ws._cached('vault', None, ws.vault)) if mask else raw_msg
         except Exception:
             msg = 'Query failed'
         hint = ''
@@ -1890,11 +1896,11 @@ def api(gw, user, method, parts, raw, base_url, filename='file.xlsx', tables=Non
     return 404, {'error': 'Unknown call'}
 
 
-def status(ws, ds, user, base_url, include_schema=True, tables=None):
+def status(ws, ds, user, base_url, include_schema=True, tables=None, mask=True):
     meta = ws.meta(ds)
     if ws.approved(ds):
         if not include_schema:
             return {'dataset': ds, 'file': meta['file'], 'approved': True}
-        return {'dataset': ds, 'file': meta['file'], 'approved': True, **ws.describe(ds, tables=tables)}
+        return {'dataset': ds, 'file': meta['file'], 'approved': True, **ws.describe(ds, tables=tables, mask=mask)}
     url = f"{base_url}/consent/{user}/{ds}?t={meta['token']}"
     return {'dataset': ds, 'file': meta['file'], 'approved': False, 'review_link': ws.link_code(url), '_url': url}
