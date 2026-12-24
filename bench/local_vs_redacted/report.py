@@ -7,7 +7,15 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 OUT_DIR = ROOT / 'bench' / 'out' / 'local-vs-redacted'
-MODEL_ORDER = ['qwen4-35b', 'inkling-2-mini', 'muse-glimmer-1.5', 'deepseek-v4.1-1214']
+MODEL_ORDER = [
+    'qwen4-35b',
+    'muse-glimmer-1.5',
+    'inkling-2-mini',
+    'deepseek-v4.1-1214',
+    'dory2-4b-q4km-k2',
+    'dory2-4b-bf16-k2',
+    'dory2-4b-bf16-k4',
+]
 CAT_ORDER = ['exact_agg', 'pii_column_query', 'messy_cleaning', 'multi_sheet_join', 'dashboard_export']
 
 

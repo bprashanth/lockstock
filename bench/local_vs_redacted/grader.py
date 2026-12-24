@@ -82,7 +82,8 @@ print(json.dumps({
 def extract_numbers(text: str) -> list[float]:
     if not text:
         return []
-    t = text.replace(',', '').replace('₹', ' ')
+    t = re.sub(r'(?<=\d)[\u00a0\u202f\u2009](?=\d{3}\b)', '', text)
+    t = t.replace(',', '').replace('₹', ' ')
     nums = []
     for m in re.finditer(r'(-?\d+(?:\.\d+)?)\s*(crores?|cr\b|lakhs?|lacs?|millions?|m\b|k\b)?', t, re.I):
         try:
@@ -244,7 +245,13 @@ def classify_failures(case: dict, ckpt: dict, num_results: list[dict], lbl_resul
 
     if stop in ('max_tokens', 'timeout', 'max_steps') or 'timeout' in err.lower() or 'max_tokens' in err.lower():
         tags.append('truncation_or_timeout')
-    if 'http ' in err.lower() or 'incomplete' in err.lower() or 'tool_call' in err.lower() or (mt.get('tool_calls', 0) == 0 and ckpt.get('status') == 'ok'):
+    if (
+        ('http ' in err.lower() and 'timeout' not in err.lower())
+        or 'incomplete' in err.lower()
+        or 'tool_call' in err.lower()
+        or mt.get('tool_format_errors', 0) > 0
+        or (mt.get('tool_calls', 0) == 0 and ckpt.get('status') == 'ok')
+    ):
         tags.append('tool_format_error')
     if mt.get('loop_breaker_triggers', 0) > 0 or (mt.get('tool_calls', 0) > 0 and mt.get('tool_errors', 0) / max(1, mt.get('tool_calls', 1)) >= 0.4):
         tags.append('sql_error_or_loop')
