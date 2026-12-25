@@ -81,6 +81,9 @@ def run_one_case_local(
     gw_port: int,
     temperature: float = 1.0,
     top_p: float = 0.95,
+    top_k: int | None = None,
+    min_p: float | None = None,
+    presence_penalty: float | None = None,
     max_steps: int = 20,
     timeout_s: int = 420,
     loop_count: int | None = None,
@@ -169,6 +172,12 @@ def run_one_case_local(
             'top_p': top_p,
             'max_tokens': max_tokens,
         }
+        if top_k is not None:
+            req_body['top_k'] = top_k
+        if min_p is not None:
+            req_body['min_p'] = min_p
+        if presence_penalty is not None:
+            req_body['presence_penalty'] = presence_penalty
         st, resp = post_openai(llm_url, req_body, timeout=min(360, max(60, int(timeout_s - (time.time() - t_start) + 15))))
         if st != 200 or not isinstance(resp, dict) or not resp.get('choices'):
             status = 'error'
@@ -354,6 +363,9 @@ def main():
     ap.add_argument('--exclude', default='srv-011', help='comma-separated case_ids to exclude (default: srv-011 Marathi)')
     ap.add_argument('--temp', type=float, default=1.0)
     ap.add_argument('--top-p', type=float, default=0.95)
+    ap.add_argument('--top-k', type=int, default=None)
+    ap.add_argument('--min-p', type=float, default=None)
+    ap.add_argument('--presence-penalty', type=float, default=None)
     ap.add_argument('--max-steps', type=int, default=20)
     ap.add_argument('--timeout', type=int, default=420)
     ap.add_argument('--force', action='store_true')
@@ -422,6 +434,9 @@ def main():
                     gw_port=args.gw_port,
                     temperature=args.temp,
                     top_p=args.top_p,
+                    top_k=args.top_k,
+                    min_p=args.min_p,
+                    presence_penalty=args.presence_penalty,
                     max_steps=args.max_steps,
                     timeout_s=args.timeout,
                     loop_count=args.loop_count,

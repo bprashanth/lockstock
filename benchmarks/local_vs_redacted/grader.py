@@ -126,6 +126,18 @@ def match_label(text: str, label: str) -> bool:
     return False
 
 
+def _resolve_artifact_path(p_str: str | None) -> str | None:
+    if not p_str:
+        return None
+    if Path(p_str).exists():
+        return p_str
+    if '/bench/out/' in p_str:
+        alt = p_str.replace('/bench/out/', '/benchmarks/out/', 1)
+        if Path(alt).exists():
+            return alt
+    return p_str
+
+
 def check_dashboard_and_export(case: dict, ckpt: dict, use_playwright: bool = True) -> dict:
     spec = case.get('dashboard_spec') or {}
     res = {
@@ -140,7 +152,7 @@ def check_dashboard_and_export(case: dict, ckpt: dict, use_playwright: bool = Tr
         'export_rows': None,
         'dashboard_score': 0.0,
     }
-    html_p_str = ckpt.get('mini_restored_html_path') or ckpt.get('mini_html_path')
+    html_p_str = _resolve_artifact_path(ckpt.get('mini_restored_html_path') or ckpt.get('mini_html_path'))
     html_text = ''
     dom_text = ''
     if html_p_str and Path(html_p_str).exists():
@@ -202,7 +214,7 @@ def check_dashboard_and_export(case: dict, ckpt: dict, use_playwright: bool = Tr
     )
 
     if spec.get('require_export'):
-        exp_p_str = ckpt.get('export_path')
+        exp_p_str = _resolve_artifact_path(ckpt.get('export_path'))
         if exp_p_str and Path(exp_p_str).exists():
             try:
                 import openpyxl
@@ -285,7 +297,7 @@ def grade_one(case: dict, ckpt: dict, use_playwright: bool = True) -> dict:
     search_text = final_text
     if case['category'] == 'dashboard_export':
         dash_res = check_dashboard_and_export(case, ckpt, use_playwright=use_playwright)
-        html_p = ckpt.get('mini_restored_html_path') or ckpt.get('mini_html_path')
+        html_p = _resolve_artifact_path(ckpt.get('mini_restored_html_path') or ckpt.get('mini_html_path'))
         if html_p and Path(html_p).exists():
             search_text = final_text + '\n' + Path(html_p).read_text(encoding='utf-8', errors='replace')
             nums = extract_numbers(search_text)

@@ -1,17 +1,18 @@
 # Proposal 06: Model Division Across the Sovereign NGO Intelligence Stack
 
-**Date:** 2026-12-25
+**Date:** 2026-12-26 (updated with Dynamic 2-bit Qwen4 + SSD engram benchmark)
 **Status:** Architecture sketch (living document - to be updated as follow-up benchmarks land)
 **Empirical Inputs:**
 - [Local ~30B Unredacted vs Redacted DeepSeek Benchmark](../docs/bench-local-slm-vs-redacted-deepseek.md) (2026-12-22, 120 runs across 30 real-server NGO cases)
 - [NVIDIA Dory 2.0 4B (Looped) vs Qwen4 35B-A3B Benchmark](../docs/bench-dory2-4b-vs-qwen4-35b.md) (2026-12-24, 87 local DGX Spark runs across 29 English text-only cases)
+- [Unsloth Dynamic 2-Bit Qwen4-35B-A3B (SSD Engram) Benchmark](../docs/bench-qwen4-2bit-ssd-engram.md) (2026-12-26, 72 local DGX Spark runs + baseline across 36 full multimodal/Indic/SQL cases)
 - Sibling `silo` hybrid search stack (`idli sync`, DuckDB BM25 + `Qwen3-Embedding-0.6B-Q8_0` + `bge-reranker-v2-m3-Q8_0`)
 
 ---
 
 ## 1. Core Design Principle: Route by Data Plane and Compute Physics, Not Model Size Alone
 
-Two empirical findings from our Dec 22-24 benchmarks reset how we should divide work across local and remote models:
+Two empirical findings from our Dec 22-24 benchmarks plus a third hardware breakthrough on Dec 26 reset how we should divide work across local and remote models:
 
 1. **Tool-first unredacted MoE beats redacted frontier on structured NGO data.**
    Once DuckDB + SQL handles arithmetic, cleaning, and joins, a locally hostable 35B-A3B MoE (`qwen/qwen4-35b-a3b`, ~3B active params/token) matched frontier `deepseek/deepseek-v4.1-flash-1214` at **18/18 (100%)** on non-PII SQL, cleaning, and joins, while sweeping **8/8** on private columns where redaction structurally blinds a remote model (partial names, hidden field notes, exact GPS). Overall: **29/30 (96.7%)** vs **25/30 (83.3%)**, dropping to **23/30 (76.7%)** once the `io_export` row-count side-channel is closed.
@@ -20,6 +21,8 @@ Two empirical findings from our Dec 22-24 benchmarks reset how we should divide 
    - `Qwen4 35B-A3B` reads ~3B active weights per token and averaged **1,804 output tokens** (395 thinking) -> ~3-6 TB total memory reads per solved spreadsheet query (~17-19s).
    - `Dory 2.0 4B` reads 4B weights `k` times per token (~6.5B active at `k=2`, ~11B at `k=4`) and averaged **3,526-5,446 output tokens** -> **~23-44 TB** per query (~86-240s).
    - Routing live DGX Spark queries from Qwen4 to Dory therefore **increases** GPU time by 3x-7x. Dory's real value is **RAM capacity** (fitting in 2.6 GiB on 8-16 GB field laptops / 8 GB Jetson edge nodes), **independent cross-architecture verification** (Silo's 2-model trust goal with 0% hallucination across 87 runs), and **offline/overnight English long-context PDF digestion** (256K context, strong AA-LCR faithfulness, 2.8% SQL error rate at `k=4`).
+3. **Unsloth Dynamic 2-bit `Qwen4 35B-A3B` (`UD-IQ2_S`) + disk-streamed engrams brings the Primary Brain down to a ~$1,000 16 GB GPU desktop.**
+   By offloading the `10.73 GiB` `per_layer_token_embd` engram table via CPU `mmap` (`-ot per_layer_token_embd=CPU --load-mode mmap --lazy-mode on`), `UD-IQ2_S` runs inside **14.95 GiB warm peak GPU VRAM** (including `mmproj-BF16.gguf` and 64K Q8_0 KV cache) + **10.31 GiB host RAM** while holding **34/36 (94.4%)** across the full multimodal + Marathi/Hindi/Kannada + DuckDB/SQL suite (vs 35/36 full baseline, 0 Vision misses, 0 Indic degradation, 0 repetition loops). Smaller `UD-IQ2_XXS` drops to 29/36 (80.6%) and should be avoided on 16 GB GPUs.
 
 ---
 
@@ -29,7 +32,7 @@ Two empirical findings from our Dec 22-24 benchmarks reset how we should divide 
 |---|---|---|---|---|
 | **Hybrid Retrieval** | `Qwen3-Embedding-0.6B-Q8_0` + `bge-reranker-v2-m3-Q8_0` + DuckDB BM25 (`silo`) | Always-on local (~1.5 GiB) | Fast indexing & retrieval over synced Drive PDFs/Docs/Slides, Gmail, WhatsApp, and public website pages. | Corpus-wide synthesis without an Org Dossier. |
 | **Deterministic Privacy & Egress Gate** | `GLiNER` (`:8899`) + regex validators + Python k-anonymity checks | Always-on local (~1 GiB) | Detecting PII, gating every table/dossier before anything leaves the server, and ensuring zero beneficiary PII escapes. | Replacing local unredacted analysis via heavy multi-turn `ccproxy` masking. |
-| **Primary Interactive Local Brain** | **`Qwen4 35B-A3B`** (FP8/Q8 ~40 GiB on Spark; Q4 ~22 GiB on 32-48 GB boxes) | Primary hub server (DGX Spark / Mac Studio) | Unredacted DuckDB/SQL analysis, messy spreadsheet cleaning, interactive `io_publish` dashboards, Marathi/Indic workbooks & voice notes, live Org Dossier assembly, and feasibility checks against internal budgets/staffing. | Pure external-world creative brainstorming where frontier CSR/funder knowledge helps. |
+| **Primary Interactive Local Brain** | **`Qwen4 35B-A3B`** (Hub: FP8/Q8 ~40 GiB; Office 16 GB GPU: **`UD-IQ2_S` 14.95 GiB VRAM** + 10.7 GiB NVMe engram + `mmproj-BF16`) | Hub server (DGX Spark / Mac Studio) **OR** single-NGO 16 GB RTX 5060 Ti desktop + NVMe SSD | Unredacted DuckDB/SQL analysis, messy spreadsheet cleaning, interactive `io_publish` dashboards, Vision OCR on screenshots/scans, Marathi/Hindi/Kannada workbooks & voice notes, live Org Dossier assembly, and feasibility checks against internal budgets/staffing. | Pure external-world creative brainstorming where frontier CSR/funder knowledge helps. |
 | **Edge / Verifier / Overnight Reader** | **`NVIDIA Dory 2.0 4B`** (`Q4_K_M` 2.6 GiB or `NVFP4` ~3.5 GiB; BF16 7.7 GiB for `k=4` audit) | (a) Offline 8-16 GB field laptops / 8 GB Jetson; (b) Spark sidecar | (1) Offline English spreadsheet assistant where 35B cannot load; (2) Independent 2nd-model fact/citation auditor against source snippets (Silo 2-model verification); (3) Overnight batch extraction of English PDF reports into structured Evidence Cards. | Load-shedding interactive Spark queries from Qwen4; Marathi/Hindi/Kannada documents. |
 | **Remote Frontier Strategist** | **`DeepSeek V4.1 Flash`** (or remote Claude/frontier, aggregate/dossier-only) | Cloud API (zero raw files, zero MCP SQL tools) | High-creativity, external-world-knowledge tasks: brainstorming next-year programs, CSR/foundation partnerships, marketing, fundraising strategy, and polishing donor narratives - fed **only** public website copy + tool-verified, PII-free aggregate tables or Org Dossiers. | Touching raw spreadsheets, raw Drive files, or masked `ccproxy` SQL loops. |
 
@@ -108,6 +111,6 @@ Whenever data crosses from the local plane to the remote strategist (Workflow B 
 This sketch will be updated empirically as we run the next round of benchmarks:
 
 1. **Dory 2.0 4B as Citation/Fact Auditor & Overnight PDF Card Extractor:** Measure Dory `BF16 k=4` / `Q4_K_M` / `NVFP4` (with `vLLM` + `loop_draft` self-speculative decoding) on real NGO annual report PDFs and Witness/Drive folders: precision/recall on extracting outcomes, funding gaps, and catching deliberate factual errors injected into a Qwen4 draft.
-2. **Local Qwen4 (Q8/FP8 on Spark) vs OpenRouter Qwen4:** Verify that self-hosted Qwen4 35B-A3B on this DGX Spark matches the 29/30 OpenRouter score and measure exact local tok/s and concurrent multi-NGO latency.
+2. **Local `Qwen4 UD-IQ2_S` on Real NVMe SSD (vs USB HDD) & Local Q8/FP8 on Spark:** Re-measure `UD-IQ2_S` decode tok/s and `srv-027` dashboard wall-clock with its 10.73 GiB engram shard on NVMe (and verify local Spark FP8/Q8 matches the 35/36 OpenRouter baseline).
 3. **Org Dossier -> Remote DeepSeek vs Local Qwen4-Only Brainstorming:** Blind-evaluate next-year strategy outputs (`programs`, `partnerships`, `fundraising`) across heterogeneous NGO folders (survey-heavy vs PDF-only vs program-folder-only) to quantify how much quality Stage 3 remote synthesis actually adds over a 100% local Qwen4 loop.
 4. **Dory with `--reasoning-budget 2048` + Cross-File DuckDB:** Re-test Dory 2.0 4B on the 10 timed-out cases once reasoning length is capped and multi-file joins run in a single DuckDB session, to measure its true ceiling on 8-16 GB field laptops.
