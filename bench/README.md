@@ -34,4 +34,20 @@ cd bench && ../.venv/bin/python gen.py g4 160 --seed 4 && cd ..    # -> out/case
 .venv/bin/python bench/run_chats.py c bench/out/chat-files.txt --n 50 --parallel 3 [--followup]
 ```
 
-`out/` is not in Git (it holds copies of test files and wire captures).
+### Local Unredacted Models vs Redacted DeepSeek & Dory 2.0 4B (`bench/local_vs_redacted/`)
+
+Resumable DuckDB + SQL benchmark over 30 curated real-server NGO cases (`srv-001`..`srv-030`, 29 English text-only excluding `srv-011` Marathi), graded deterministically with headless Chromium Playwright verification for published dashboards:
+
+- `local_vs_redacted/curate_cases.py`: harvests server datasets read-only and builds verified ground truth (`bench/out/local-vs-redacted/cases.jsonl`).
+- `local_vs_redacted/runner.py`: isolated gateway (`:8879`) runner comparing 3 unredacted ~30B models (`qwen4-35b`, `muse-glimmer-1.5`, `inkling-2-mini`) vs redacted `deepseek-v4.1-1214` (report: [docs/bench-local-slm-vs-redacted-deepseek.md](../docs/bench-local-slm-vs-redacted-deepseek.md)).
+- `local_vs_redacted/run_dory.py`: isolated gateway (`:8878`) runner against local `llama-server` (`:8082`) for NVIDIA `Dory2.0-4B` (`BF16 k=2`, `BF16 k=4`, `Q4_K_M k=2`; report: [docs/bench-dory2-4b-vs-qwen4-35b.md](../docs/bench-dory2-4b-vs-qwen4-35b.md)).
+- `local_vs_redacted/grader.py` & `report.py`: deterministic grading, Playwright dashboard rendering, and side-by-side markdown tables.
+
+```
+.venv/bin/python bench/local_vs_redacted/curate_cases.py
+.venv/bin/python bench/local_vs_redacted/runner.py --parallel 4 --max-usd 15.0
+.venv/bin/python bench/local_vs_redacted/run_dory.py --label dory2-4b-bf16-k2 --slug nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16@k=2 --loop-count 2 --exclude srv-011
+.venv/bin/python bench/local_vs_redacted/grader.py && .venv/bin/python bench/local_vs_redacted/report.py
+```
+
+`out/` is not in Git (it holds copies of test files, raw checkpoints, and wire captures).
