@@ -2,12 +2,12 @@
 """Phase 3: Deterministic numeric/label/SQL/dashboard grader + failure taxonomy.
 
 Reads:
-  bench/out/local-vs-redacted/cases.jsonl
-  bench/out/local-vs-redacted/checkpoints/<model>/<case_id>.json
+  benchmarks/out/local-vs-redacted/cases.jsonl
+  benchmarks/out/local-vs-redacted/checkpoints/<model>/<case_id>.json
 
 Writes:
-  bench/out/local-vs-redacted/grades.jsonl
-  bench/out/local-vs-redacted/summary.json
+  benchmarks/out/local-vs-redacted/grades.jsonl
+  benchmarks/out/local-vs-redacted/summary.json
 """
 import argparse
 import json
@@ -19,7 +19,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-OUT_DIR = ROOT / 'bench' / 'out' / 'local-vs-redacted'
+OUT_DIR = ROOT / 'benchmarks' / 'out' / 'local-vs-redacted'
 
 WORDS = {w: i for i, w in enumerate('zero one two three four five six seven eight nine ten eleven twelve'.split())}
 

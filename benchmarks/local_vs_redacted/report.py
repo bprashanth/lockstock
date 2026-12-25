@@ -6,7 +6,7 @@ from collections import defaultdict
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-OUT_DIR = ROOT / 'bench' / 'out' / 'local-vs-redacted'
+OUT_DIR = ROOT / 'benchmarks' / 'out' / 'local-vs-redacted'
 MODEL_ORDER = [
     'qwen4-35b',
     'muse-glimmer-1.5',

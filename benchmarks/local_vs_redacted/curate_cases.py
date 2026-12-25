@@ -2,8 +2,8 @@
 """Phase 1: Harvest server datasets + real queries and compute verified ground truth.
 
 Reads ~/lockstock-data/ strictly read-only. Writes gitignored artifacts to:
-  bench/out/local-vs-redacted/cases.jsonl
-  bench/out/local-vs-redacted/manifest.json
+  benchmarks/out/local-vs-redacted/cases.jsonl
+  benchmarks/out/local-vs-redacted/manifest.json
 """
 import argparse
 import json
@@ -24,7 +24,7 @@ import ioservice  # noqa: E402
 from lib import filekit as fk  # noqa: E402
 
 DATA_ROOT = Path.home() / 'lockstock-data'
-OUT_DIR = ROOT / 'bench' / 'out' / 'local-vs-redacted'
+OUT_DIR = ROOT / 'benchmarks' / 'out' / 'local-vs-redacted'
 SKIP_WORKSPACES = {'witness-stage-a', '_anon', 'run', 'shots', 'ffprofile'}
 
 

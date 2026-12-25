@@ -41,6 +41,7 @@ raw/
 
 # Local scratch, benchmark outputs, and large/real data files
 .prompts/
+benchmarks/out/
 bench/out/
 *.xlsx
 *.xlsm

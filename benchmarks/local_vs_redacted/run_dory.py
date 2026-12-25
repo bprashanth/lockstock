@@ -2,10 +2,10 @@
 """Run the Lockstock NGO DuckDB/SQL benchmark against a local OpenAI-compatible llama-server (e.g. Dory 2.0 4B).
 
 Uses the exact same:
-  - curated cases (bench/out/local-vs-redacted/cases.jsonl)
+  - curated cases (benchmarks/out/local-vs-redacted/cases.jsonl)
   - isolated Lockstock gateway + hosted MCP DuckDB backend (mode=passthrough, mask=False, hidden=0)
   - SYSTEM_PROMPT, tool schemas, session pinning, and workspace artifact capture
-  - atomic per-case checkpoint format (bench/out/local-vs-redacted/checkpoints/<model_label>/<case_id>.json)
+  - atomic per-case checkpoint format (benchmarks/out/local-vs-redacted/checkpoints/<model_label>/<case_id>.json)
 
 Adds local llama-server throughput metrics (decode_tok_s, prefill_tok_s, predicted_ms, prompt_ms)
 and tool-call / reasoning-trace parse diagnostics.
@@ -27,7 +27,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'gateway'))
-sys.path.insert(0, str(ROOT / 'bench'))
+sys.path.insert(0, str(ROOT / 'benchmarks'))
 
 import gateway as gw_mod  # noqa: E402
 from local_vs_redacted.runner import (  # noqa: E402

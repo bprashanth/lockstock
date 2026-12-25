@@ -64,7 +64,7 @@ no PII or large runtime output can be committed):
 | `~/lockstock-data/run/io-<person>.json` | `gateway/ctl.sh config` / `gateway/gateway.py event-config` | Per-person Claude Desktop config holding their IO key and Cloudflare token |
 | `~/.config/lockstock/keys.json` & `gateway.env` | `gateway/gateway.py` (`Keys`) / operator | Hashed user keys, budgets, and gateway environment settings |
 | `~/.config/idlisseus/openrouter.json` | Operator | Upstream `idli-remote` API key |
-| `bench/out/` (local only, gitignored) | `bench/` scripts | Benchmark JSONL logs and run outputs |
+| `benchmarks/out/` (local only, gitignored) | `benchmarks/` scripts | Benchmark JSONL logs and run outputs |
 
 ## Layout
 

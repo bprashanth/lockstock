@@ -8,7 +8,7 @@ Arms:
   - deepseek-v4.1-1214 (deepseek/deepseek-v4.1-flash-1214)   : redacted   (mode=protect, review_defaults + ccproxy)
 
 All 4 models run through the identical DuckDB + SQL hosted MCP backend on 127.0.0.1:8879.
-Atomic per-case checkpoints are written to bench/out/local-vs-redacted/checkpoints/<model_label>/<case_id>.json.
+Atomic per-case checkpoints are written to benchmarks/out/local-vs-redacted/checkpoints/<model_label>/<case_id>.json.
 """
 import argparse
 import copy
@@ -30,13 +30,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'gateway'))
-sys.path.insert(0, str(ROOT / 'bench'))
+sys.path.insert(0, str(ROOT / 'benchmarks'))
 
 import gateway as gw_mod  # noqa: E402
 import ioservice  # noqa: E402
 import tier0  # noqa: E402
 
-OUT_DIR = ROOT / 'bench' / 'out' / 'local-vs-redacted'
+OUT_DIR = ROOT / 'benchmarks' / 'out' / 'local-vs-redacted'
 RUNTIME_DIR = OUT_DIR / 'runtime'
 PORT = 8879
 GW_URL = f'http://127.0.0.1:{PORT}'
