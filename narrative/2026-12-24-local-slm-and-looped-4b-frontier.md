@@ -2,7 +2,7 @@
 
 Between 2026-12-22 and 2026-12-24 we ran two connected benchmarks on real NGO spreadsheets and queries harvested from this server (`~/lockstock-data/`), testing a core architectural assumption behind Lockstock: **is a remote frontier model behind Lockstock's PII redaction proxy still necessary once DuckDB + SQL handles exact computation, or can self-hosted open-weights models running unredacted on local hardware beat it?**
 
-[Previous chapter](2026-12-12-witness-lab-and-jugaad-baseline.md), [chronology](../chronology/), [~30B unredacted vs redacted DeepSeek report](../docs/bench-local-slm-vs-redacted-deepseek.md), [Dory 2.0 4B vs Qwen4 35B-A3B report](../docs/bench-dory2-4b-vs-qwen4-35b.md).
+[Previous chapter](2026-12-12-witness-lab-and-jugaad-baseline.md), [chronology](../chronology/), [~30B unredacted vs redacted DeepSeek report](../docs/bench-local-slm-vs-redacted-deepseek.md), [Dory 2.0 4B vs Qwen4 35B-A3B report](../docs/bench-dory2-4b-vs-qwen4-35b.md), [Model Division architecture sketch](../proposals/06-model-division.md).
 
 ## 1. Local ~30B Unredacted Beats Remote Redacted DeepSeek (2026-12-22)
 

@@ -23,6 +23,7 @@ Running stateful, lossy, fuzzy string substitution over all three planes on ever
 | 03 | [03-immutable-history-ledger.md](03-immutable-history-ledger.md) | `io` + `lockstock` | Exact round-trip ledger for model-emitted blocks & IO-certified tool results (eliminates history drift, gaslighting, and cold re-masking) |
 | 04 | [04-progressive-schema-and-loop-guards.md](04-progressive-schema-and-loop-guards.md) | `lockstock` | Stop `io_files` calling `describe()` (-89 s), compact two-level `io_read`, cached `describe()`, schema-aware SQL errors + 3-strike loop breaker, timing logs & `UsageTap.closed` fix |
 | 05 | [05-strict-per-chat-file-boundary.md](05-strict-per-chat-file-boundary.md) | `lockstock` | Hard server-enforced per-chat dataset pinning keyed by Claude Desktop `metadata.user_id.session_id` and `/app` `chat_id`; ties `io_files`/`io_read`/`io_execute` and `active_scope` strictly to the active chat's files, plus pre-model upload intercept |
+| 06 | [06-model-division.md](06-model-division.md) | `lockstock` + `silo` | Architecture sketch dividing roles across local `Qwen4 35B-A3B` (primary unredacted hub brain), `Dory 2.0 4B` (8-16 GB edge laptops, 2nd-model citation auditor, overnight PDF cards), `silo` hybrid search, deterministic GLiNER/k-anon egress gate, and remote `DeepSeek` (Org Dossier -> next-year brainstorming) |
 
 ## Confirmed 42.5-Minute Attribution (tester, 2026-12-02)
 
