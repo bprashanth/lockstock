@@ -1,11 +1,12 @@
 # Proposal 06: Model Division Across the Sovereign NGO Intelligence Stack
 
-**Date:** 2026-12-26 (updated with Dynamic 2-bit Qwen4 + SSD engram benchmark)
+**Date:** 2026-12-27 (updated with Dynamic 2-bit Qwen4 + TableFree Q3_K_XL ablation)
 **Status:** Architecture sketch (living document - to be updated as follow-up benchmarks land)
 **Empirical Inputs:**
 - [Local ~30B Unredacted vs Redacted DeepSeek Benchmark](../docs/bench-local-slm-vs-redacted-deepseek.md) (2026-12-22, 120 runs across 30 real-server NGO cases)
 - [NVIDIA Dory 2.0 4B (Looped) vs Qwen4 35B-A3B Benchmark](../docs/bench-dory2-4b-vs-qwen4-35b.md) (2026-12-24, 87 local DGX Spark runs across 29 English text-only cases)
 - [Unsloth Dynamic 2-Bit Qwen4-35B-A3B (SSD Engram) Benchmark](../docs/bench-qwen4-2bit-ssd-engram.md) (2026-12-26, 72 local DGX Spark runs + baseline across 36 full multimodal/Indic/SQL cases)
+- [Qwen4-35B-A3B-TableFree (Q3_K_XL) Ablation Benchmark](../docs/bench-qwen4-tablefree-q3kxl.md) (2026-12-27, 36 local DGX Spark runs with MTP-2, ruling out TableFree + translator in favor of keeping the PLE engram table)
 - Sibling `silo` hybrid search stack (`idli sync`, DuckDB BM25 + `Qwen3-Embedding-0.6B-Q8_0` + `bge-reranker-v2-m3-Q8_0`)
 
 ---
@@ -21,8 +22,8 @@ Two empirical findings from our Dec 22-24 benchmarks plus a third hardware break
    - `Qwen4 35B-A3B` reads ~3B active weights per token and averaged **1,804 output tokens** (395 thinking) -> ~3-6 TB total memory reads per solved spreadsheet query (~17-19s).
    - `Dory 2.0 4B` reads 4B weights `k` times per token (~6.5B active at `k=2`, ~11B at `k=4`) and averaged **3,526-5,446 output tokens** -> **~23-44 TB** per query (~86-240s).
    - Routing live DGX Spark queries from Qwen4 to Dory therefore **increases** GPU time by 3x-7x. Dory's real value is **RAM capacity** (fitting in 2.6 GiB on 8-16 GB field laptops / 8 GB Jetson edge nodes), **independent cross-architecture verification** (Silo's 2-model trust goal with 0% hallucination across 87 runs), and **offline/overnight English long-context PDF digestion** (256K context, strong AA-LCR faithfulness, 2.8% SQL error rate at `k=4`).
-3. **Unsloth Dynamic 2-bit `Qwen4 35B-A3B` (`UD-IQ2_S`) + disk-streamed engrams brings the Primary Brain down to a ~$1,000 16 GB GPU desktop.**
-   By offloading the `10.73 GiB` `per_layer_token_embd` engram table via CPU `mmap` (`-ot per_layer_token_embd=CPU --load-mode mmap --lazy-mode on`), `UD-IQ2_S` runs inside **14.95 GiB warm peak GPU VRAM** (including `mmproj-BF16.gguf` and 64K Q8_0 KV cache) + **10.31 GiB host RAM** while holding **34/36 (94.4%)** across the full multimodal + Marathi/Hindi/Kannada + DuckDB/SQL suite (vs 35/36 full baseline, 0 Vision misses, 0 Indic degradation, 0 repetition loops). Smaller `UD-IQ2_XXS` drops to 29/36 (80.6%) and should be avoided on 16 GB GPUs.
+3. **Unsloth Dynamic 2-bit `Qwen4 35B-A3B` (`UD-IQ2_S`) + disk-streamed engrams brings the Primary Brain down to 16 GB VRAM / 32 GB RAM machines - and keeping the PLE engram table is non-negotiable.**
+   By offloading the `10.73 GiB` `per_layer_token_embd` engram table via CPU `mmap` (`-ot per_layer_token_embd=CPU --load-mode mmap --lazy-mode on`), `UD-IQ2_S` runs inside **14.95 GiB warm peak GPU VRAM** (including `mmproj-BF16.gguf` and 64K Q8_0 KV cache) + **10.31 GiB host RAM** while holding **34/36 (94.4%)** across the full multimodal + Marathi/Hindi/Kannada + DuckDB/SQL suite (vs 35/36 full baseline, 0 Vision misses, 0 Indic degradation, 0 repetition loops). Both smaller `UD-IQ2_XXS` (`29/36 = 80.6%`) and `TableFree Q3_K_XL` (`28/36 = 77.8%`, `16.98 GiB` VRAM, 2.7x higher SQL error rate, Devanagari numeral & `₹` collapse) degrade core SQL discipline and should not replace `UD-IQ2_S` (or hybrid-offloaded `UD-Q4_K_M` on 64 GB RAM + 16 GB GPU desktops).
 
 ---
 

@@ -10,6 +10,7 @@ OUT_DIR = ROOT / 'benchmarks' / 'out' / 'local-vs-redacted'
 MODEL_ORDER = [
     'qwen4-35b',
     'qwen4-35b-iq2-s',
+    'qwen4-35b-tablefree-q3kxl',
     'qwen4-35b-iq2-xxs',
     'muse-glimmer-1.5',
     'inkling-2-mini',
