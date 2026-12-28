@@ -1,5 +1,7 @@
 # What should Idli do in 2027?
 
+**28 December · Current discussion** — [The six-class course](course.md) · [Can we minify Frappe workflows?](unification.md) · [Models, services and handoffs](services.md)
+
 27 December 2026 · First discussion · Recommendation open · [Evidence from the three repos](evidence.md)
 
 **My bet is that a programme team will come back every week for a credible answer to “Who did we miss, and what can we still do about it?”** Ask a sponsor to pay for the team to act on that answer and retire one reporting chore in the bargain.
@@ -45,3 +47,6 @@ My proposed bar for continuing is two teams independently returning with fresh r
 ## Discussion log
 
 **27 Dec** — No product or hardware decision yet. The first question for the next conversation is concrete. **Which relationship can we use to change what happens next Friday — a programme head who can act on a missed visit, or a funder who can retire a form?** That determines which side to approach first.
+
+
+**28 Dec** — Organise the next exploration around the Freedom Box and two parallel teaching sessions for four departments. Test the Witness pattern from both a user task and an open-source product. The proposed first comparison is grant utilisation in T4GC FMS and visit reconciliation in Frappe Changemakers, with campaign delivery as the counterexample. A common course is plausible for review and publishing. Which writes to support and which services to integrate remain open. No deployment or product replacement has been approved.
