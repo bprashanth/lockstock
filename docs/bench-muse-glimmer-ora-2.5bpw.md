@@ -71,3 +71,33 @@ Zero failures in **Indic** (4/4 including Marathi SQL `srv-011` and Devanagari n
 2. **Is `3.1bpw` (`10.00 GiB`) worth testing?**
    - **Optional / low priority unless you want pure-`low` `35/36` without retries:** `3.1bpw` adds `+1.73 GiB` VRAM, which with `mmproj-BF16` (`3.59 GiB`) would push warm VRAM to `~14.7 GiB` (cutting free headroom back down to `~1.3 GiB`, same as `UD-IQ2_S`).
    - **Higher-leverage next test on 16 GB GPUs:** Test **`2.5bpw` + `mmproj-Q8_0` (`1.91 GiB`) + `DFlash-2` drafter (`1.75 GiB`)** (or `3.1bpw` + `mmproj-Q8_0`), which keeps total VRAM around **`~13.0-13.8 GiB`** while unlocking speculative-decoding speedups or extra precision without sacrificing the 2.5+ GiB co-hosting budget.
+
+---
+
+## 5. Follow-Up: `mmproj-Q8_0` Vision Check & Multi-User Concurrency (`--parallel 4` vs `--parallel 8`, No Drafter)
+
+Tested `Muse-Glimmer-1.5-30B-Ora-2.5bpw.gguf` + `mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf` (`1.91 GiB`, from `unsloth/Muse-Glimmer-1.5-30B-GGUF`) on stock `llama.cpp` (`:8085`, `-ngl 999 -fa on -ctk q8_0 -ctv q8_0 --temp 1.0 --top-p 0.95 --top-k 64 --jinja --reasoning-effort low`, DFlash-2 OFF).
+
+### A. `mmproj-Q8_0` Vision Accuracy & VRAM Savings
+- **Vision accuracy: 3/3 (100%) on the first pass at `--reasoning-effort low`** (`vis-001` 1.00 in 11.9s, `vis-002` 1.00 in 21.4s, `vis-003` 1.00 in 14.3s; ~`23.1 tok/s`; zero `medium` retries needed - matching/exceeding `mmproj-BF16`).
+- **VRAM savings:** Even after doubling total context to `-c 131072` across `--parallel 4` (4 slots x 32K), cold/warm VRAM dropped from `12.50 / 12.95 GiB` (`mmproj-BF16`, `-c 65536`, `--parallel 1`) down to **`11.44 / 11.86 GiB`** (`11,719 / 12,148 MiB`), freeing **`+4.14 GiB`** on a 16 GB RTX 5060 Ti.
+
+### B. Real Multi-User Concurrency Sweep (Distinct Per-User NGO Prompts, 512 Output Tokens/User)
+
+| Server Config | Concurrent Users (`N`) | Prompt / User | Per-User Decode | Aggregate Decode | Scaling vs `N=1` | Avg Prefill Wait | Wall Med / Max | Warm Peak VRAM (16 GB Free) | Warm Host RSS |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `--parallel 4`, `-c 131072` (32K/slot) | 1 | ~2.3K tok | **22.6 tok/s** | 22.6 tok/s | 1.00x | 2.5s | 25.2 / 25.2s | **11.86 GiB (+4.14 GiB)** | 2.99 GiB |
+| `--parallel 4`, `-c 131072` (32K/slot) | 2 | ~2.3K tok | **21.4 tok/s** | 42.9 tok/s | 1.90x | 4.9s | 28.8 / 28.9s | **11.86 GiB (+4.14 GiB)** | 2.99 GiB |
+| `--parallel 4`, `-c 131072` (32K/slot) | 4 | ~2.3K tok | **17.7 tok/s** | **71.0 tok/s** | **3.14x** | 8.7s | 37.7 / 37.7s | **11.86 GiB (+4.14 GiB)** | 2.99 GiB |
+| `--parallel 4`, `-c 131072` (32K/slot) | 4 | ~8.3K tok | **13.5 tok/s** | 54.0 tok/s | 2.39x | 24.3s | 63.9 / 64.2s | **11.86 GiB (+4.14 GiB)** | 2.99 GiB |
+| `--parallel 8`, `-c 262144` (32K/slot) | 6 | ~2.3K tok | **14.7 tok/s** | **88.4 tok/s** | **3.91x** | 11.2s | 48.8 / 49.0s | **12.94 GiB (+3.06 GiB)** | 3.92 GiB |
+| `--parallel 8`, `-c 262144` (32K/slot) | 8 | ~2.3K tok | **11.7 tok/s** | **93.7 tok/s** | **4.15x** | 15.1s | 59.3 / 59.5s | **12.94 GiB (+3.06 GiB)** | 3.92 GiB |
+| `--parallel 8`, `-c 262144` (32K/slot) | 8 | ~8.3K tok | **8.1 tok/s** | 64.7 tok/s | 2.86x | **43.0s** | 111.8 / 112.6s | **12.94 GiB (+3.06 GiB)** | 3.92 GiB |
+
+### C. Can We Have More Than 4 Parallel Users?
+- **VRAM says yes (easily up to 8 slots on a 16 GB GPU):** Each extra 4 slots x 32K `q8_0` KV (`+131K` tokens) adds only **`~1.08 GiB`** warm VRAM (`11.86 GiB` at `p=4` -> `12.94 GiB` at `p=8`, still leaving **`+3.06 GiB` free** on a 16 GB RTX 5060 Ti!).
+- **Compute/latency puts the sweet spot at `--parallel 4` to `--parallel 6` (with `--kv-unified`):**
+  - Moving `N=1 -> 4` scales aggregate throughput **3.14x** (`71.0 tok/s`) while keeping every user at `17.7 tok/s` (~3x reading speed).
+  - Moving `N=4 -> 6` adds another **+25%** aggregate throughput (`88.4 tok/s`, `14.7 tok/s`/user) at only `~12.4 GiB` VRAM (**+3.6 GiB free**).
+  - Moving `N=6 -> 8` yields only **+6%** extra aggregate decode (`88.4 -> 93.7 tok/s`) while heavy 8.3K-context prefill balloons to `43.0s` TTFT and per-user decode drops to `8.1 tok/s`.
+- **Recommended production flags (16 GB RTX 5060 Ti office hub):** `--mmproj mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf -c 196608 --parallel 6 --kv-unified -ctk q8_0 -ctv q8_0` (or `--parallel 4 -c 131072 --kv-unified` for lower heavy-prefill TTFT), giving shared system-prompt KV caching plus `3.5-4.1 GiB` free VRAM for GLiNER + embeddings/reranker.
