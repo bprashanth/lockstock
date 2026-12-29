@@ -1,6 +1,8 @@
 # What should Idli do in 2027?
 
-**28 December · Current discussion** — [The six-class course](course.md) · [Can we minify Frappe workflows?](unification.md) · [Models, services and handoffs](services.md)
+**29 December · Current discussion** — [From a goal to an installed Witness mini](builder.md)
+
+**28 December · Course design** — [The six-class course](course.md) · [Can we minify Frappe workflows?](unification.md) · [Models, services and handoffs](services.md)
 
 27 December 2026 · First discussion · Recommendation open · [Evidence from the three repos](evidence.md)
 
@@ -50,3 +52,5 @@ My proposed bar for continuing is two teams independently returning with fresh r
 
 
 **28 Dec** — Organise the next exploration around the Freedom Box and two parallel teaching sessions for four departments. Test the Witness pattern from both a user task and an open-source product. The proposed first comparison is grant utilisation in T4GC FMS and visit reconciliation in Frappe Changemakers, with campaign delivery as the counterexample. A common course is plausible for review and publishing. Which writes to support and which services to integrate remain open. No deployment or product replacement has been approved.
+
+**29 Dec** — Refine the POC before building. Start with a six-month gym goal and generate a personal phone app from an agreed evidence plan. Use synthetic data with a frontier builder and private Silo services at runtime. Test reuse by generating a field visit tracker with the same runtime. Raw media retention and Dropbox scope remain user choices.
