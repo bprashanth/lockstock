@@ -84,6 +84,7 @@ def run_one_case_local(
     top_k: int | None = None,
     min_p: float | None = None,
     presence_penalty: float | None = None,
+    reasoning_effort: str | None = None,
     max_steps: int = 20,
     timeout_s: int = 420,
     loop_count: int | None = None,
@@ -178,6 +179,8 @@ def run_one_case_local(
             req_body['min_p'] = min_p
         if presence_penalty is not None:
             req_body['presence_penalty'] = presence_penalty
+        if reasoning_effort is not None:
+            req_body['reasoning_effort'] = reasoning_effort
         st, resp = post_openai(llm_url, req_body, timeout=min(360, max(60, int(timeout_s - (time.time() - t_start) + 15))))
         if st != 200 or not isinstance(resp, dict) or not resp.get('choices'):
             status = 'error'
@@ -366,6 +369,7 @@ def main():
     ap.add_argument('--top-k', type=int, default=None)
     ap.add_argument('--min-p', type=float, default=None)
     ap.add_argument('--presence-penalty', type=float, default=None)
+    ap.add_argument('--reasoning-effort', default=None, help='Optional OpenAI/llama-server reasoning_effort (e.g. low, medium, high)')
     ap.add_argument('--max-steps', type=int, default=20)
     ap.add_argument('--timeout', type=int, default=420)
     ap.add_argument('--force', action='store_true')
@@ -437,6 +441,7 @@ def main():
                     top_k=args.top_k,
                     min_p=args.min_p,
                     presence_penalty=args.presence_penalty,
+                    reasoning_effort=args.reasoning_effort,
                     max_steps=args.max_steps,
                     timeout_s=args.timeout,
                     loop_count=args.loop_count,

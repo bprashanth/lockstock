@@ -269,6 +269,8 @@ def main():
     ap.add_argument('--top-k', type=int, default=None)
     ap.add_argument('--min-p', type=float, default=None)
     ap.add_argument('--presence-penalty', type=float, default=None)
+    ap.add_argument('--reasoning-effort', default=None)
+    ap.add_argument('--only', help='comma-separated case_ids')
     ap.add_argument('--force', action='store_true')
     args = ap.parse_args()
 
@@ -283,12 +285,19 @@ def main():
         sampling['min_p'] = args.min_p
     if args.presence_penalty is not None:
         sampling['presence_penalty'] = args.presence_penalty
+    if args.reasoning_effort is not None:
+        sampling['reasoning_effort'] = args.reasoning_effort
+
+    cases = CASES
+    if args.only:
+        want = {x.strip() for x in args.only.split(',') if x.strip()}
+        cases = [c for c in CASES if c['case_id'] in want]
 
     out_dir = OUT_DIR / 'vision_indic' / args.label
     out_dir.mkdir(parents=True, exist_ok=True)
 
     passed = 0
-    for c in CASES:
+    for c in cases:
         cp = out_dir / f"{c['case_id']}.json"
         if cp.exists() and not args.force:
             prev = json.loads(cp.read_text(encoding='utf-8'))
@@ -318,7 +327,7 @@ def main():
             f"tps={mt.get('decode_tok_s', 0):5.1f} {res.get('error') or ''}",
             flush=True,
         )
-    print(f'[{args.label}] Vision+Indic total: {passed}/{len(CASES)}')
+    print(f'[{args.label}] Vision+Indic total: {passed}/{len(cases)}')
 
 
 if __name__ == '__main__':
