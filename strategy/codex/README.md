@@ -1,6 +1,8 @@
 # What should Idli do in 2027?
 
-**29 December · Current discussion** — [From a goal to an installed Witness mini](builder.md)
+**30 December · Hermes Web trial** — [What the prototype proves](hermes-trial.md)
+
+**29 December · Builder design** — [From a goal to an installed Witness mini](builder.md)
 
 **28 December · Course design** — [The six-class course](course.md) · [Can we minify Frappe workflows?](unification.md) · [Models, services and handoffs](services.md)
 
