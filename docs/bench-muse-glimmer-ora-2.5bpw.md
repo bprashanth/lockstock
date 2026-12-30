@@ -15,24 +15,23 @@
 
 ---
 
-## 1. Score, Speed, & Footprint vs Qwen4 `UD-IQ2_S` & Baseline (Full 36-Case Suite)
+## 1. Score, Speed, & Footprint vs Leading Local Models (Full 36-Case Suite; Dory 29 EN-Only)
 
-| Metric | Qwen4 Baseline (OpenRouter) | Qwen4 `UD-IQ2_S` (+ USB HDD engram) | **Muse-Glimmer Ora `2.5bpw` (`low`)** | **Ora `2.5bpw` (`low` + `med` retry on 3 fails)** |
-|---|---:|---:|---:|---:|
-| **Overall Pass Rate (36 cases)** | **35/36 (97.2%)** | **34/36 (94.4%)** | **33/36 (91.7%)** | **35/36 (97.2%) manual** *(36/36 auto)* |
-| DuckDB/SQL All (30 cases) | 29/30 (96.7%) | 28/30 (93.3%) | **28/30 (93.3%)** | **29/30 (96.7%) manual** *(30/30 auto)* |
-| English DuckDB/SQL (29 cases) | 28/29 (96.6%) | 27/29 (93.1%) | **27/29 (93.1%)** | **28/29 (96.6%) manual** *(29/29 auto)* |
-| **Vision (3 NGO screenshots)** | 3/3 (100.0%) | 3/3 (100.0%) | 2/3 (66.7%) | **3/3 (100.0%)** |
-| **Indic (4: `srv-011` + MR/HI/KN)** | 4/4 (100.0%) | 4/4 (100.0%) | **4/4 (100.0%)** | **4/4 (100.0%)** |
-| **HTML Dashboards (4 Playwright)** | 3/4 (75.0%) | 3/4 (75.0%) | **4/4 (100.0%)** | **4/4 (100.0%)** |
-| **SQL / Tool Error Rate (DuckDB 30)** | 5.4% | 5.8% | **7.4%** | ~5.8% |
-| **Avg Output / Thinking Tokens (All 36)** | 1,560 / 357 | 1,666 / 370 | **1,208 / 221** *(lowest of all)* | 1,367 / 335 |
-| **Decode Speed (Mean / Median / Peak)** | Cloud | 17.5 / 17.0 / 25.0 *(USB HDD)* | **20.0 / 20.0 / 20.6 tok/s** *(dense 28B, no drafter)* | 20.0 tok/s |
-| **Median / Mean Wall-Clock (All 36)** | 12.1s / 20.1s | 70.4s / 124.9s | **41.1s / 68.4s** | 43.2s / 72.3s |
-| **Median / Mean Wall-Clock (DuckDB 30)** | 17.0s / 23.5s | 87.5s / 139.7s | **48.0s / 78.9s** | 48.0s / 81.9s |
-| **Resident GPU VRAM (Cold / Warm Peak)** | Cloud | 14.78 / 14.95 GiB (`15,310 MiB`) | **12.50 / 12.95 GiB** (`12,804 / 13,265 MiB`) | **12.95 GiB** (`13,265 MiB`) |
-| **Free Headroom on 16 GB RTX 5060 Ti** | - | +1.05 GiB | **+3.05 GiB FREE** (`3,119 MiB`) | **+3.05 GiB FREE** |
-| **Host CPU RAM RSS (Cold / Warm Peak)** | Cloud | 0.92 / 10.31 GiB (`2.20 GiB RssFile`) | **1.10 / 9.72 GiB** (`0.05 GiB RssFile`) | 9.63 GiB (`0.05 GiB RssFile`) |
+| Metric | Qwen4 Baseline (OpenRouter) | Qwen4 `UD-IQ2_S` (+ HDD engram) | **Muse-Glimmer Ora `2.5bpw` (`low`)** | **Ora `2.5bpw` (`low` + `med` retry)** | Dory 2.0 4B `Q4_K_M` (`k=2`, EN only) | Dory 2.0 4B `BF16` (`k=4`, EN only) |
+|---|---:|---:|---:|---:|---:|---:|
+| **Overall Pass Rate** | **35/36 (97.2%)** | **34/36 (94.4%)** | **33/36 (91.7%)** | **35/36 manual** *(36/36 auto)* | 23/29 (79.3% EN) | 19/29 (65.5% EN; 100% completed) |
+| DuckDB/SQL All (30 cases) | 29/30 (96.7%) | 28/30 (93.3%) | **28/30 (93.3%)** | **29/30 manual** *(30/30 auto)* | 23/29 *(excl. `srv-011`)* | 19/29 *(excl. `srv-011`)* |
+| English DuckDB/SQL (29 cases) | 28/29 (96.6%) | 27/29 (93.1%) | **27/29 (93.1%)** | **28/29 manual** *(29/29 auto)* | 23/29 (79.3%) | 19/29 (65.5%) |
+| **Vision (3 NGO screenshots)** | 3/3 (100.0%) | 3/3 (100.0%) | 2/3 (`mmproj-BF16`) / **3/3 (`mmproj-Q8_0`)** | **3/3 (100.0%)** | N/A (text-only) | N/A (text-only) |
+| **Indic (4: `srv-011` + MR/HI/KN)** | 4/4 (100.0%) | 4/4 (100.0%) | **4/4 (100.0%)** | **4/4 (100.0%)** | N/A (EN-only) | N/A (EN-only) |
+| **HTML Dashboards (4 Playwright)** | 3/4 (75.0%) | 3/4 (75.0%) | **4/4 (100.0%)** | **4/4 (100.0%)** | 2/4 (50.0%) | 0/4 *(420s timeout)* |
+| **SQL / Tool Error Rate (DuckDB)** | 5.4% | 5.8% | 7.4% | ~5.8% | 15.5% | **2.8%** *(lowest of all)* |
+| **Avg Output / Thinking Tokens** | 1,560 / 357 | 1,666 / 370 | **1,208 / 221** *(lowest)* | 1,367 / 335 | 5,446 / 4,070 | 2,545 / 1,967 |
+| **Decode Speed (GB10, no drafter)** | Cloud | 17.5 *(USB HDD)* | **20.0-23.1 tok/s** *(up to 93.7 batched)* | 20.0 tok/s | **48.5 tok/s** | 13.7 tok/s |
+| **Median Wall-Clock (All / DuckDB)** | 12.1s / 17.0s | 70.4s / 87.5s | **41.1s / 48.0s** | 43.2s / 48.0s | - / 86.2s | - / 240.4s |
+| **Resident GPU VRAM (Warm Peak)** | Cloud | 14.95 GiB (`15,310 MiB`) | **12.95 GiB** (`BF16 mmproj`) / **11.86 GiB** (`Q8 mmproj`, `p=4`) | 12.95 GiB | **~3.4 GiB** (`2.6 GiB` GGUF) | **~8.6 GiB** (`7.7 GiB` GGUF) |
+| **Free Headroom on 16 GB GPU** | - | +1.05 GiB | **+3.05 GiB** (`BF16`) / **+4.14 GiB** (`Q8`, `p=4`) | +3.05 GiB | +12.6 GiB | +7.4 GiB |
+| **Host CPU RAM RSS (Warm Peak)** | Cloud | 10.31 GiB (`2.20 GiB` engram cache) | 9.72 GiB (`p=1`) / **2.99 GiB** (`Q8`, `p=4`) | 9.63 GiB | **<1 GiB** | **<1 GiB** |
 
 ---
 
