@@ -8,6 +8,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 OUT_DIR = ROOT / 'benchmarks' / 'out' / 'local-vs-redacted'
 MODEL_ORDER = [
+    'basalt-muse-nvfp4-low',
+    'basalt-qwen4-nvfp4',
     'qwen4-35b',
     'qwen4-35b-iq2-s',
     'muse-glimmer-ora-2.5bpw-low',
