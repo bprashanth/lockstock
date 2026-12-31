@@ -43,6 +43,9 @@ raw/
 .prompts/
 benchmarks/out/
 bench/out/
+*.gguf
+*.basalt
+*.safetensors
 *.xlsx
 *.xlsm
 *.xls
